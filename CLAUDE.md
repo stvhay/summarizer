@@ -54,6 +54,10 @@ If the request does not name a source, inspect `local/inbox/` before requesting 
 
 A successful helper result completes mechanical preparation only. Still read the full transcript, choose a profile, review primary sources and visuals, write the summary, and perform the final editing and summary/link checks above. Its manifest and logs are local/private. Blocked results preserve partial work; follow the reported conflict or prerequisite instead of bypassing it. The helper never performs the final cleanup or publishes anything.
 
+### Optional local decision support
+
+The project-owned [Laya task router](.pi/skills/laya-task-router/SKILL.md) can classify or select among short text candidates when the host already exposes `laya_predict`. It does not replace full-transcript reading, factual/visual review, or any archive and approval gate. Its 19-case catalog is an optional aid, not a required model call for every summary.
+
 ## Summary Profiles
 
 Choose structure by content, not platform. Do not force one template onto every video.

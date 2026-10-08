@@ -67,6 +67,14 @@ Paste a video URL; the agent follows `CLAUDE.md`. For local video material witho
 
 Works with YouTube, archive.org, and any other site [yt-dlp supports](https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md).
 
+## Optional Laya decision skill
+
+[`.pi/skills/laya-task-router/`](.pi/skills/laya-task-router/SKILL.md) adapts [Jay E's 19 Jev–Claude use cases](https://www.youtube.com/watch?v=3iDiWTt8lok) into an agent applicability check and local Laya invocation workflow. Its [catalog](.pi/skills/laya-task-router/references/use-cases.md) includes adapted questions and boundaries for every case. It does not replace the video-summary workflow.
+
+In Pi, run `/reload`, then `/skill:laya-task-router <task>` to force loading; automatic skill selection is advisory, not an every-turn hook. The skill requires the host's existing `laya_predict` tool and an already-running English Laya server at `127.0.0.1:8001`. Neither is installed by this repository. Missing tools/server stop that decision branch; no downloads, startup, retries, or hosted fallback. Other agents can read the skill, but need a compatible authorized tool to execute it.
+
+Behavior checks live under [`.pi/skill-evals/laya-task-router/scenarios/`](.pi/skill-evals/laya-task-router/scenarios/). Smoke tests verify invocation and handling, not production accuracy or calibrated thresholds.
+
 ## Mechanical preparation helper
 
 Requires Python **3.11+**, ffmpeg, ffprobe, and Bash; online sources also need **uv and Node.js**. Python, uv and Node.js are explicit in the Nix shell and Homebrew setup. After changing `flake.nix`, restart the session so direnv reloads it.
