@@ -1,0 +1,304 @@
+"""Unified command-line interface for summarizer."""
+
+import argparse
+import json
+from pathlib import Path
+import sys
+
+from .config import load_config, set_config_value
+from .core import SummarizerError, parse_timestamp_seconds, safe_path
+from .frames import build_montage, capture_scenes, optimize_images
+from .gist import publish_gist
+from .lint import check_directory, check_vault
+from .media import Work, capture_workspace, clean_workspace, prepare_video, recover_workspace
+from .obsidian import publish_all, publish_summary
+
+
+def _add_prepare_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("source", help="Video URL or local video file path")
+    parser.add_argument("--workspace", help="Local workspace root override")
+    parser.add_argument("--slug", required=True, help="4-6 word lowercase hyphenated slug")
+    for option in ("id", "title", "speaker", "date", "source-url", "subtitles"):
+        parser.add_argument(f"--{option}")
+    parser.add_argument("--subtitle-stream", type=int, help="Absolute ffprobe subtitle stream index")
+    parser.add_argument("--language", help="Preferred subtitle/ASR language (default: en)")
+    parser.add_argument("--model", help="Path to Whisper GGML model file")
+    parser.add_argument(
+        "--source-subtitles-checked",
+        action="store_true",
+        help="Confirm archive.org direct sidecars were checked and none were usable",
+    )
+    parser.add_argument(
+        "--keep-pre-subs",
+        action="store_true",
+        help="Retain <id>.pre-subs.mkv backup alongside final archive",
+    )
+    parser.add_argument(
+        "--no-group-transcript",
+        action="store_true",
+        help="Emit one line per cue instead of grouping cues into paragraphs",
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build top-level ArgumentParser for summarizer."""
+    parser = argparse.ArgumentParser(prog="summarizer", description="Archival media, document, and recipe summarizer helper")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    # Video preparation (prepare + video alias)
+    for name in ("prepare", "video"):
+        p = sub.add_parser(name, help="Acquire archival .mkv, subtitles/ASR, and grouped transcript")
+        _add_prepare_args(p)
+
+    # Legacy-compatible recovery
+    rec = sub.add_parser("recover", help="Verify manually completed workspace and update manifest")
+    rec.add_argument("directory", help="Summary directory")
+    rec.add_argument("--source", required=True, help="Exact recorded source")
+    rec.add_argument("--archive-sha256", required=True, help="Expected SHA-256 of final archive")
+    rec.add_argument("--subtitles", required=True, help="Original SRT in source workspace")
+    rec.add_argument("--provenance", nargs="*", default=[], help="Extra sidecars with matching summary copies")
+
+    # Capture (backwards-compatible) + rich frames subcommand
+    cap = sub.add_parser("capture", help="Capture 12 overview frames or 5-frame bursts at --at seconds")
+    cap.add_argument("directory", help="Summary directory")
+    cap.add_argument("--at", nargs="+", type=float, help="Timestamps in seconds")
+
+    frames_p = sub.add_parser("frames", help="Extract overview, bursts, scene keyframes, contact sheets, or optimize images")
+    frames_sub = frames_p.add_subparsers(dest="frames_cmd", required=True)
+
+    f_ov = frames_sub.add_parser("overview", help="Extract 12 evenly spaced overview frames")
+    f_ov.add_argument("directory")
+    f_ov.add_argument("--at", nargs="+", type=float)
+
+    f_sc = frames_sub.add_parser("scenes", help="Extract scene-change keyframes (for slide decks)")
+    f_sc.add_argument("directory")
+    f_sc.add_argument("--threshold", type=float, default=0.25)
+    f_sc.add_argument("--min-interval", type=float, default=2.0)
+    f_sc.add_argument("--start", help="Window start (seconds or HH:MM:SS)")
+    f_sc.add_argument("--end", help="Window end (seconds or HH:MM:SS)")
+    f_sc.add_argument("--max-frames", type=int, default=48)
+
+    f_mon = frames_sub.add_parser("montage", help="Build timestamp-labeled contact sheets")
+    f_mon.add_argument("directory")
+    f_mon.add_argument("--interval", type=float, default=240.0, help="Sampling interval in seconds (default: 240)")
+    f_mon.add_argument("--cols", type=int, default=4)
+    f_mon.add_argument("--rows", type=int, default=4)
+    f_mon.add_argument("--start", help="Window start (seconds or HH:MM:SS)")
+    f_mon.add_argument("--end", help="Window end (seconds or HH:MM:SS)")
+
+    f_opt = frames_sub.add_parser("optimize", help="Strip metadata & resize selected frames into output images/")
+    f_opt.add_argument("images", nargs="+", help="Input image files")
+    f_opt.add_argument("--out", required=True, help="Destination directory (e.g. local/summaries/<slug>/images)")
+    f_opt.add_argument("--names", nargs="+", help="Optional destination filenames matching inputs")
+    f_opt.add_argument("--max-width", type=int, default=1280)
+    f_opt.add_argument("--quality", type=int, default=85)
+
+    # Check & verify
+    ver = sub.add_parser("verify", help="Read-only verification of prepared workspace")
+    ver.add_argument("directory")
+    ver.add_argument("--deep", action="store_true", help="Include full streaming packet hash comparison")
+
+    chk = sub.add_parser("check", help="Validate workspace archive + markdown links/anchors/timestamps, or an Obsidian vault")
+    chk.add_argument("directory", nargs="?", help="Summary directory to check")
+    chk.add_argument("--vault", help="Obsidian vault directory to lint")
+    chk.add_argument("--deep", action="store_true", help="Run full streaming packet verification")
+
+    # Clean
+    cln = sub.add_parser("clean", help="Dry-run or apply cleanup of disposable scratch artifacts")
+    cln.add_argument("directory")
+    cln.add_argument("--apply", action="store_true", help="Delete listed disposable files")
+
+    # Publish
+    pub = sub.add_parser("publish", help="Publish summaries to Obsidian vault or GitHub Gist")
+    pub_sub = pub.add_subparsers(dest="publish_target", required=True)
+
+    p_obs = pub_sub.add_parser("obsidian", help="Publish one summary directory or --all summaries to an Obsidian vault")
+    p_obs.add_argument("directory", nargs="?", help="Summary directory to publish")
+    p_obs.add_argument("--all", action="store_true", help="Publish all summaries in workspace/summaries")
+    p_obs.add_argument("--workspace", help="Workspace root override")
+    p_obs.add_argument("--vault", help="Obsidian vault path override")
+    p_obs.add_argument("--type", dest="content_type", choices=["video", "podcast", "conference", "dossier", "recipe", "textbook-chapter"])
+    p_obs.add_argument("--link-style", choices=["wikilink", "markdown"], default="wikilink")
+    p_obs.add_argument("--dry-run", action="store_true")
+
+    p_gist = pub_sub.add_parser("gist", help="Publish a summary directory to GitHub Gist")
+    p_gist.add_argument("directory", help="Summary directory to publish")
+    p_gist.add_argument("--file", dest="md_file", help="Specific markdown file inside directory")
+    p_gist.add_argument("--public", action="store_true", help="Create a public gist (default: secret)")
+    p_gist.add_argument("--update", dest="update_gist_id", help="Existing gist ID or URL to update")
+    p_gist.add_argument("--description", help="Override gist description")
+    p_gist.add_argument("--dry-run", action="store_true")
+
+    # Config
+    cfg = sub.add_parser("config", help="Inspect or update ~/.config/summarizer/config.toml")
+    cfg_sub = cfg.add_subparsers(dest="config_cmd", required=True)
+    cfg_sub.add_parser("show", help="Print resolved configuration")
+    cfg_set = cfg_sub.add_parser("set", help="Set a config value")
+    cfg_set.add_argument("key")
+    cfg_set.add_argument("value")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entry point returning 0 on success or 1 on blocked/domain error."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        result = _dispatch(args)
+        print(json.dumps(result))
+        return 0
+    except (OSError, ValueError, KeyError, TypeError, SummarizerError) as error:
+        print(json.dumps({"status": "blocked", "error": str(error), "warnings": ["Partial files preserved; no cleanup performed."]}))
+        return 1
+
+
+def _dispatch(args: argparse.Namespace) -> dict:
+    cmd = args.command
+    if cmd in ("prepare", "video"):
+        cfg = load_config(workspace=args.workspace, whisper_model=args.model, language=args.language)
+        return prepare_video(
+            cfg,
+            source=args.source,
+            slug=args.slug,
+            ident=args.id,
+            title=args.title,
+            speaker=args.speaker,
+            date=args.date,
+            source_url=args.source_url,
+            subtitles=args.subtitles,
+            subtitle_stream=args.subtitle_stream,
+            language=args.language,
+            model=args.model,
+            source_subtitles_checked=args.source_subtitles_checked,
+            keep_pre_subs=args.keep_pre_subs,
+            group_transcript=not args.no_group_transcript,
+        )
+    if cmd == "recover":
+        return recover_workspace(
+            Path(args.directory),
+            source=args.source,
+            archive_sha256=args.archive_sha256,
+            subtitles=args.subtitles,
+            provenance=args.provenance,
+        )
+    if cmd == "capture":
+        return capture_workspace(Path(args.directory), timestamps=args.at)
+    if cmd == "frames":
+        return _dispatch_frames(args)
+    if cmd == "verify":
+        from .media import verify_work
+        with Work(Path(args.directory), readonly=True, verify_hashes=True) as work:
+            return verify_work(work, deep=args.deep)
+    if cmd == "check":
+        if args.vault:
+            res = check_vault(Path(args.vault))
+        else:
+            if not args.directory:
+                raise SummarizerError("Provide a summary directory or --vault PATH")
+            res = check_directory(Path(args.directory), deep=args.deep)
+        if res.get("errors"):
+            raise SummarizerError("; ".join(res["errors"]))
+        return res
+    if cmd == "clean":
+        return clean_workspace(Path(args.directory), apply=args.apply)
+    if cmd == "publish":
+        return _dispatch_publish(args)
+    if cmd == "config":
+        if args.config_cmd == "show":
+            return {"status": "ok", **load_config().to_dict()}
+        cfg = set_config_value(args.key, args.value)
+        return {"status": "ok", **cfg.to_dict()}
+    raise SummarizerError(f"Unknown command: {cmd}")
+
+
+def _resolve_archive_and_prep(directory: Path) -> tuple[Path, Path, Path | None]:
+    d = safe_path(directory)
+    try:
+        with Work(d, readonly=True) as work:
+            return work.archive_path(), work.prep, work.prep / "commands.log"
+    except SummarizerError:
+        mkvs = sorted(d.glob("*.mkv"))
+        if not mkvs:
+            raise
+        prep = d / "frames"
+        return mkvs[0], prep, None
+
+
+def _dispatch_frames(args: argparse.Namespace) -> dict:
+    sub = args.frames_cmd
+    if sub == "overview":
+        return capture_workspace(Path(args.directory), timestamps=args.at)
+    if sub == "optimize":
+        out_paths = optimize_images(
+            [Path(p) for p in args.images],
+            Path(args.out),
+            names=args.names,
+            max_width=args.max_width,
+            quality=args.quality,
+        )
+        return {"status": "ok", "images": [str(p) for p in out_paths]}
+
+    archive, prep, log = _resolve_archive_and_prep(Path(args.directory))
+    start = parse_timestamp_seconds(args.start) if args.start else None
+    end = parse_timestamp_seconds(args.end) if args.end else None
+    if sub == "scenes":
+        items = capture_scenes(
+            archive,
+            prep / "scenes",
+            threshold=args.threshold,
+            min_interval=args.min_interval,
+            start=start,
+            end=end,
+            max_frames=args.max_frames,
+            log=log,
+        )
+        return {"status": "ok", "archive": str(archive), "frames": items}
+    if sub == "montage":
+        sheets = build_montage(
+            archive,
+            prep / "montage",
+            interval=args.interval,
+            cols=args.cols,
+            rows=args.rows,
+            start=start,
+            end=end,
+            log=log,
+        )
+        return {"status": "ok", "archive": str(archive), "montages": [str(p) for p in sheets]}
+    raise SummarizerError(f"Unknown frames subcommand: {sub}")
+
+
+def _dispatch_publish(args: argparse.Namespace) -> dict:
+    if args.publish_target == "obsidian":
+        cfg = load_config(workspace=args.workspace, vault=args.vault)
+        if args.all:
+            return publish_all(
+                cfg.workspace / "summaries",
+                cfg.vault,
+                link_style=args.link_style,
+                dry_run=args.dry_run,
+            )
+        if not args.directory:
+            raise SummarizerError("Provide a summary directory or --all")
+        return publish_summary(
+            Path(args.directory),
+            cfg.vault,
+            content_type=args.content_type,
+            link_style=args.link_style,
+            dry_run=args.dry_run,
+        )
+    if args.publish_target == "gist":
+        return publish_gist(
+            Path(args.directory),
+            md_file=Path(args.md_file) if args.md_file else None,
+            public=args.public,
+            update_gist_id=args.update_gist_id,
+            description=args.description,
+            dry_run=args.dry_run,
+        )
+    raise SummarizerError(f"Unknown publish target: {args.publish_target}")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

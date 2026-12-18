@@ -1,0 +1,156 @@
+"""Configuration discovery and TOML persistence for summarizer."""
+
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import tomllib
+
+from .core import atomic_write_text, require
+
+ALLOWED_KEYS = {
+    "workspace": str,
+    "vault": str,
+    "models_dir": str,
+    "whisper_model": str,
+    "ytdlp_ttl_hours": int,
+    "diarize_backend": str,
+    "language": str,
+}
+
+
+@dataclass(frozen=True)
+class Config:
+    """Resolved runtime configuration for summarizer commands."""
+
+    workspace: Path
+    vault: Path
+    models_dir: Path
+    whisper_model: Path
+    cache_dir: Path
+    config_path: Path
+    ytdlp_ttl_hours: int = 24
+    diarize_backend: str = "auto"
+    language: str = "en"
+
+    def to_dict(self) -> dict:
+        """Return JSON-serializable configuration mapping."""
+        return {
+            "config_path": str(self.config_path),
+            "workspace": str(self.workspace),
+            "vault": str(self.vault),
+            "models_dir": str(self.models_dir),
+            "whisper_model": str(self.whisper_model),
+            "cache_dir": str(self.cache_dir),
+            "ytdlp_ttl_hours": self.ytdlp_ttl_hours,
+            "diarize_backend": self.diarize_backend,
+            "language": self.language,
+        }
+
+
+def default_config_path() -> Path:
+    """Return active TOML configuration path."""
+    env_cfg = os.environ.get("SUMMARIZER_CONFIG")
+    if env_cfg:
+        return Path(env_cfg).expanduser()
+    return Path.home() / ".config" / "summarizer" / "config.toml"
+
+
+def read_toml_config(path: Path) -> dict:
+    """Load TOML configuration file if present, else empty dict."""
+    if not path.is_file():
+        return {}
+    return tomllib.loads(path.read_text(encoding="utf-8"))
+
+
+def _default_workspace(cwd: Path | None = None) -> Path:
+    cwd = cwd or Path.cwd()
+    if (cwd / "local").is_dir() or (cwd / "pyproject.toml").is_file():
+        return cwd / "local"
+    return Path.home() / ".local" / "share" / "summarizer"
+
+
+def load_config(
+    *,
+    workspace: str | Path | None = None,
+    vault: str | Path | None = None,
+    models_dir: str | Path | None = None,
+    whisper_model: str | Path | None = None,
+    ytdlp_ttl_hours: int | None = None,
+    diarize_backend: str | None = None,
+    language: str | None = None,
+    config_path: Path | None = None,
+) -> Config:
+    """Resolve configuration from CLI overrides, environment variables, TOML file, and defaults."""
+    cfg_path = config_path or default_config_path()
+    raw = read_toml_config(cfg_path)
+
+    ws_val = workspace or os.environ.get("SUMMARIZER_WORKSPACE") or raw.get("workspace")
+    ws_path = Path(ws_val).expanduser() if ws_val else _default_workspace()
+    ws_path = Path(os.path.abspath(ws_path))
+
+    vault_val = vault or os.environ.get("SUMMARIZER_VAULT") or raw.get("vault")
+    vault_path = Path(vault_val).expanduser() if vault_val else (ws_path / "vault")
+    vault_path = Path(os.path.abspath(vault_path))
+
+    models_val = models_dir or os.environ.get("SUMMARIZER_MODELS_DIR") or raw.get("models_dir")
+    models_path = Path(models_val).expanduser() if models_val else (ws_path / "models")
+    models_path = Path(os.path.abspath(models_path))
+
+    model_val = whisper_model or os.environ.get("SUMMARIZER_WHISPER_MODEL") or raw.get("whisper_model")
+    model_path = Path(model_val).expanduser() if model_val else (models_path / "ggml-large-v3-turbo.bin")
+    model_path = Path(os.path.abspath(model_path))
+
+    ttl_env = os.environ.get("SUMMARIZER_YTDLP_TTL_HOURS")
+    if ytdlp_ttl_hours is not None:
+        ttl = int(ytdlp_ttl_hours)
+    elif ttl_env is not None:
+        ttl = int(ttl_env)
+    else:
+        ttl = int(raw.get("ytdlp_ttl_hours", 24))
+
+    backend = diarize_backend or os.environ.get("SUMMARIZER_DIARIZE_BACKEND") or str(raw.get("diarize_backend", "auto"))
+    lang = language or str(raw.get("language", "en"))
+
+    cache_val = os.environ.get("SUMMARIZER_CACHE_DIR")
+    cache_path = Path(cache_val).expanduser().resolve() if cache_val else (Path.home() / ".cache" / "summarizer").resolve()
+
+    return Config(
+        workspace=ws_path,
+        vault=vault_path,
+        models_dir=models_path,
+        whisper_model=model_path,
+        cache_dir=cache_path,
+        config_path=cfg_path,
+        ytdlp_ttl_hours=ttl,
+        diarize_backend=backend,
+        language=lang,
+    )
+
+
+def _format_toml_value(val: object) -> str:
+    if isinstance(val, int) and not isinstance(val, bool):
+        return str(val)
+    escaped = str(val).replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def set_config_value(key: str, value: str, config_path: Path | None = None) -> Config:
+    """Persist one validated setting into config.toml and return the updated Config."""
+    require(key in ALLOWED_KEYS, f"Unknown config key '{key}'; expected one of {', '.join(sorted(ALLOWED_KEYS))}")
+    cfg_path = config_path or default_config_path()
+    data = read_toml_config(cfg_path)
+    expected_type = ALLOWED_KEYS[key]
+    if expected_type is int:
+        try:
+            parsed: object = int(value)
+        except ValueError as exc:
+            raise ValueError(f"Invalid integer for '{key}': {value}") from exc
+    else:
+        if key == "diarize_backend":
+            require(value in ("auto", "sherpa-onnx", "tinydiarize", "off"), f"Invalid diarize_backend: {value}")
+        parsed = str(value)
+    data[key] = parsed
+    lines = [f"{k} = {_format_toml_value(v)}" for k, v in sorted(data.items()) if k in ALLOWED_KEYS]
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(cfg_path, "\n".join(lines) + "\n")
+    return load_config(config_path=cfg_path)
