@@ -16,6 +16,7 @@ from .lint import check_directory, check_vault
 from .media import Work, capture_workspace, clean_workspace, prepare_video, recover_workspace
 from .obsidian import publish_all, publish_summary
 from .podcast import label_speakers, list_episodes, prepare_podcast, transcribe_workspace
+from .recipe import prepare_recipe
 
 
 def _add_prepare_args(parser: argparse.ArgumentParser) -> None:
@@ -241,6 +242,24 @@ def build_parser() -> argparse.ArgumentParser:
     d_sc = dos_sub.add_parser("scaffold", help="Generate initial source-synthesis.md scaffold if absent")
     d_sc.add_argument("directory")
 
+    # Cooking recipes
+    recp = sub.add_parser("recipe", help="Extract cooking recipes from websites, videos, or cookbooks (PDF/EPUB/photos)")
+    recp_sub = recp.add_subparsers(dest="recipe_cmd", required=True)
+    r_prep = recp_sub.add_parser("prepare", help="Prepare structured recipe workspace and recipe.draft.md")
+    r_prep.add_argument("sources", nargs="+", help="Recipe URL, video file, PDF/EPUB, or page photos")
+    r_prep.add_argument("--workspace")
+    r_prep.add_argument("--slug", required=True)
+    r_prep.add_argument("--from", dest="source_from", choices=["auto", "web", "video", "book"], default="auto")
+    r_prep.add_argument("--title")
+    r_prep.add_argument("--author")
+    r_prep.add_argument("--book")
+    r_prep.add_argument("--isbn")
+    r_prep.add_argument("--edition")
+    r_prep.add_argument("--page")
+    r_prep.add_argument("--pages", help="PDF page or range (e.g. 42-44)")
+    r_prep.add_argument("--section", help="EPUB chapter index or title match")
+    r_prep.add_argument("--subtitles")
+
     return parser
 
 
@@ -334,6 +353,24 @@ def _dispatch(args: argparse.Namespace) -> dict:
         return _dispatch_conference(args)
     if cmd == "dossier":
         return _dispatch_dossier(args)
+    if cmd == "recipe":
+        if args.recipe_cmd == "prepare":
+            cfg = load_config(workspace=args.workspace)
+            return prepare_recipe(
+                cfg,
+                sources=args.sources,
+                slug=args.slug,
+                source_from=args.source_from,
+                title=args.title,
+                author=args.author,
+                book=args.book,
+                isbn=args.isbn,
+                edition=args.edition,
+                page=args.page,
+                pages=args.pages,
+                section=args.section,
+                subtitles=args.subtitles,
+            )
     raise SummarizerError(f"Unknown command: {cmd}")
 
 
