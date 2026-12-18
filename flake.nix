@@ -26,7 +26,8 @@
               imagemagick
               mkvtoolnix
               whisper-cpp
-	      mdfried
+              poppler-utils
+              mdfried
             ];
             shellHook = ''
               true
