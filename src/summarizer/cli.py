@@ -17,6 +17,7 @@ from .media import Work, capture_workspace, clean_workspace, prepare_video, reco
 from .obsidian import publish_all, publish_summary
 from .podcast import label_speakers, list_episodes, prepare_podcast, transcribe_workspace
 from .recipe import prepare_recipe
+from .textbook import crop_figure, prepare_textbook, textbook_toc
 
 
 def _add_prepare_args(parser: argparse.ArgumentParser) -> None:
@@ -260,6 +261,34 @@ def build_parser() -> argparse.ArgumentParser:
     r_prep.add_argument("--section", help="EPUB chapter index or title match")
     r_prep.add_argument("--subtitles")
 
+    # Textbook chapters
+    tb = sub.add_parser("textbook", help="Inspect TOC, extract PDF/EPUB textbook chapters, and crop page figures")
+    tb_sub = tb.add_subparsers(dest="textbook_cmd", required=True)
+
+    tb_toc = tb_sub.add_parser("toc", help="Print table of contents / chapter bounds for PDF or EPUB")
+    tb_toc.add_argument("source", help="PDF or EPUB file path")
+
+    tb_prep = tb_sub.add_parser("prepare", help="Extract chapter text, rendered pages/images, and chapter.draft.md")
+    tb_prep.add_argument("sources", nargs="+", help="PDF, EPUB, or scanned page images")
+    tb_prep.add_argument("--workspace")
+    tb_prep.add_argument("--slug", required=True)
+    tb_prep.add_argument("--chapter", help="Chapter number or title substring")
+    tb_prep.add_argument("--pages", help="PDF page range (e.g. 55-82)")
+    tb_prep.add_argument("--book", help="Book title override")
+    tb_prep.add_argument("--authors", nargs="+", help="Author name(s)")
+    tb_prep.add_argument("--edition")
+    tb_prep.add_argument("--isbn")
+    tb_prep.add_argument("--title", help="Chapter title override")
+    tb_prep.add_argument("--no-render-pages", action="store_true", help="Skip PNG page rendering for PDF")
+    tb_prep.add_argument("--dpi", type=int, default=150)
+
+    tb_crop = tb_sub.add_parser("crop", help="Crop a diagram/equation from a rendered PDF page into images/")
+    tb_crop.add_argument("directory")
+    tb_crop.add_argument("--page", type=int, required=True)
+    tb_crop.add_argument("--box", required=True, help="Pixel bounding box x,y,w,h")
+    tb_crop.add_argument("--name", required=True, help="Output figure filename (under images/)")
+    tb_crop.add_argument("--max-width", type=int, default=1280)
+
     return parser
 
 
@@ -371,7 +400,40 @@ def _dispatch(args: argparse.Namespace) -> dict:
                 section=args.section,
                 subtitles=args.subtitles,
             )
+    if cmd == "textbook":
+        return _dispatch_textbook(args)
     raise SummarizerError(f"Unknown command: {cmd}")
+
+
+def _dispatch_textbook(args: argparse.Namespace) -> dict:
+    sub = args.textbook_cmd
+    if sub == "toc":
+        return textbook_toc(args.source)
+    if sub == "prepare":
+        cfg = load_config(workspace=args.workspace)
+        return prepare_textbook(
+            cfg,
+            sources=args.sources,
+            slug=args.slug,
+            chapter=args.chapter,
+            pages=args.pages,
+            book=args.book,
+            authors=args.authors,
+            edition=args.edition,
+            isbn=args.isbn,
+            title=args.title,
+            render_pages=not args.no_render_pages,
+            dpi=args.dpi,
+        )
+    if sub == "crop":
+        return crop_figure(
+            Path(args.directory),
+            page=args.page,
+            box=args.box,
+            name=args.name,
+            max_width=args.max_width,
+        )
+    raise SummarizerError(f"Unknown textbook subcommand: {sub}")
 
 
 def _dispatch_dossier(args: argparse.Namespace) -> dict:
