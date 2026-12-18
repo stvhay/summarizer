@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 
 from .asr import fetch_diarize_models, models_status
+from .conference import build_index, extract_talk_frames, init_session, set_talks, transcribe_talks
 from .config import load_config, set_config_value
 from .core import SummarizerError, parse_timestamp_seconds, safe_path
 from .frames import build_montage, capture_scenes, optimize_images
@@ -176,6 +177,45 @@ def build_parser() -> argparse.ArgumentParser:
     mod_fetch.add_argument("kind", choices=["diarize"])
     mod_fetch.add_argument("--force", action="store_true")
 
+    # Conference sessions
+    conf = sub.add_parser("conference", help="Multi-talk session archiving, MKV chapters, talk slicing, and MOC indexing")
+    conf_sub = conf.add_subparsers(dest="conference_cmd", required=True)
+
+    c_init = conf_sub.add_parser("init", help="Acquire shared conference .mkv and generate timestamped contact sheets")
+    c_init.add_argument("source")
+    c_init.add_argument("--workspace")
+    c_init.add_argument("--slug", required=True)
+    c_init.add_argument("--title")
+    c_init.add_argument("--event")
+    c_init.add_argument("--date")
+    c_init.add_argument("--subtitles")
+    c_init.add_argument("--montage-interval", type=float, default=240.0)
+
+    c_set = conf_sub.add_parser("set-talks", help="Register talk boundaries, create talk dirs, and write MKV chapters")
+    c_set.add_argument("directory")
+    c_set.add_argument("--schedule", help="JSON or CSV schedule file")
+    c_set.add_argument("--talk", action="append", help="Repeatable START|END|TITLE[|SPEAKER]")
+    c_set.add_argument("--no-chapters", action="store_true")
+
+    c_tr = conf_sub.add_parser("transcribe", help="Slice/transcribe individual talks")
+    c_tr.add_argument("directory")
+    c_tr.add_argument("--talk", nargs="+", type=int, help="1-based talk numbers (default: all)")
+    c_tr.add_argument("--language")
+    c_tr.add_argument("--model")
+    c_tr.add_argument("--diarize", choices=["auto", "sherpa-onnx", "tinydiarize", "off"])
+    c_tr.add_argument("--num-speakers", type=int)
+
+    c_fr = conf_sub.add_parser("frames", help="Extract slides/frames for a specific talk window")
+    c_fr.add_argument("directory")
+    c_fr.add_argument("--talk", type=int, required=True)
+    c_fr.add_argument("--mode", choices=["scenes", "montage", "burst"], default="scenes")
+    c_fr.add_argument("--threshold", type=float, default=0.25)
+    c_fr.add_argument("--interval", type=float, default=30.0)
+    c_fr.add_argument("--at", nargs="+", type=float)
+
+    c_idx = conf_sub.add_parser("index", help="Build or refresh conference README.md Map of Content")
+    c_idx.add_argument("directory")
+
     return parser
 
 
@@ -265,7 +305,55 @@ def _dispatch(args: argparse.Namespace) -> dict:
         if args.models_cmd == "status":
             return models_status(cfg)
         return fetch_diarize_models(cfg, force=args.force)
+    if cmd == "conference":
+        return _dispatch_conference(args)
     raise SummarizerError(f"Unknown command: {cmd}")
+
+
+def _dispatch_conference(args: argparse.Namespace) -> dict:
+    sub = args.conference_cmd
+    if sub == "init":
+        cfg = load_config(workspace=args.workspace)
+        return init_session(
+            cfg,
+            source=args.source,
+            slug=args.slug,
+            title=args.title,
+            event=args.event,
+            date=args.date,
+            subtitles=args.subtitles,
+            montage_interval=args.montage_interval,
+        )
+    if sub == "set-talks":
+        return set_talks(
+            Path(args.directory),
+            schedule=args.schedule,
+            talks=args.talk,
+            write_chapters=not args.no_chapters,
+        )
+    if sub == "transcribe":
+        cfg = load_config(whisper_model=args.model, language=args.language, diarize_backend=args.diarize)
+        return transcribe_talks(
+            Path(args.directory),
+            cfg,
+            talk_numbers=args.talk,
+            language=args.language,
+            model=args.model,
+            diarize=args.diarize,
+            num_speakers=args.num_speakers,
+        )
+    if sub == "frames":
+        return extract_talk_frames(
+            Path(args.directory),
+            talk_number=args.talk,
+            mode=args.mode,
+            threshold=args.threshold,
+            interval=args.interval,
+            timestamps=args.at,
+        )
+    if sub == "index":
+        return build_index(Path(args.directory))
+    raise SummarizerError(f"Unknown conference subcommand: {sub}")
 
 
 def _dispatch_podcast(args: argparse.Namespace) -> dict:

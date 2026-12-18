@@ -82,7 +82,7 @@ def capture_scenes(
     if t_start > 0:
         cmd.extend(["-ss", f"{t_start:.3f}"])
     if end is not None:
-        cmd.extend(["-to", f"{t_end:.3f}"])
+        cmd.extend(["-t", f"{t_end - t_start:.3f}"])
     cmd.extend(["-i", str(archive), "-map", "0:v:0", "-vf", vf, "-fps_mode", "vfr", "-frames:v", str(max_frames), "-q:v", "2", str(pattern)])
     # ffmpeg showinfo writes PTS info to stderr.
     import subprocess
