@@ -9,6 +9,7 @@ from .asr import fetch_diarize_models, models_status
 from .conference import build_index, extract_talk_frames, init_session, set_talks, transcribe_talks
 from .config import load_config, set_config_value
 from .core import SummarizerError, parse_timestamp_seconds, safe_path
+from .dossier import add_source, dossier_status, init_dossier, scaffold_synthesis
 from .frames import build_montage, capture_scenes, optimize_images
 from .gist import publish_gist
 from .lint import check_directory, check_vault
@@ -216,6 +217,30 @@ def build_parser() -> argparse.ArgumentParser:
     c_idx = conf_sub.add_parser("index", help="Build or refresh conference README.md Map of Content")
     c_idx.add_argument("directory")
 
+    # Dossiers
+    dos = sub.add_parser("dossier", help="Multi-source research dossiers (video, podcast, web, PDF, markdown)")
+    dos_sub = dos.add_subparsers(dest="dossier_cmd", required=True)
+
+    d_init = dos_sub.add_parser("init", help="Initialize a multi-source dossier directory")
+    d_init.add_argument("--workspace")
+    d_init.add_argument("--slug", required=True)
+    d_init.add_argument("--title")
+
+    d_add = dos_sub.add_parser("add", help="Ingest a source into an existing dossier")
+    d_add.add_argument("directory")
+    d_add.add_argument("source", help="URL or local file path")
+    d_add.add_argument("--kind", choices=["auto", "video", "podcast", "web", "pdf", "markdown"], default="auto")
+    d_add.add_argument("--id")
+    d_add.add_argument("--label")
+    d_add.add_argument("--subtitles")
+    d_add.add_argument("--language")
+
+    d_st = dos_sub.add_parser("status", help="List ingested dossier sources and word counts")
+    d_st.add_argument("directory")
+
+    d_sc = dos_sub.add_parser("scaffold", help="Generate initial source-synthesis.md scaffold if absent")
+    d_sc.add_argument("directory")
+
     return parser
 
 
@@ -307,7 +332,33 @@ def _dispatch(args: argparse.Namespace) -> dict:
         return fetch_diarize_models(cfg, force=args.force)
     if cmd == "conference":
         return _dispatch_conference(args)
+    if cmd == "dossier":
+        return _dispatch_dossier(args)
     raise SummarizerError(f"Unknown command: {cmd}")
+
+
+def _dispatch_dossier(args: argparse.Namespace) -> dict:
+    sub = args.dossier_cmd
+    if sub == "init":
+        cfg = load_config(workspace=args.workspace)
+        return init_dossier(cfg, slug=args.slug, title=args.title)
+    if sub == "add":
+        cfg = load_config(language=args.language)
+        return add_source(
+            Path(args.directory),
+            cfg,
+            args.source,
+            kind=args.kind,
+            ident=args.id,
+            label=args.label,
+            subtitles=args.subtitles,
+            language=args.language,
+        )
+    if sub == "status":
+        return dossier_status(Path(args.directory))
+    if sub == "scaffold":
+        return scaffold_synthesis(Path(args.directory))
+    raise SummarizerError(f"Unknown dossier subcommand: {sub}")
 
 
 def _dispatch_conference(args: argparse.Namespace) -> dict:
