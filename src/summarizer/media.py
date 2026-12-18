@@ -774,7 +774,7 @@ def clean_workspace(directory: Path, *, apply: bool = False) -> dict:
         pre_subs = work.directory / f"{ident}.pre-subs{work.archive_path().suffix}"
         if pre_subs.is_file():
             disposable.append(pre_subs)
-        for pattern in ("overview-*.jpg", "candidate-*.jpg", "scene-*.jpg", f"{ident}.from-vtt.srt"):
+        for pattern in ("overview-*.jpg", "candidate-*.jpg", "scene-*.jpg", f"{ident}.from-vtt.srt", f"{ident}.enclosure*"):
             for p in sorted(work.prep.glob(pattern)):
                 if p.is_file():
                     disposable.append(p)

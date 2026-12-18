@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import sys
 
+from .asr import fetch_diarize_models, models_status
 from .config import load_config, set_config_value
 from .core import SummarizerError, parse_timestamp_seconds, safe_path
 from .frames import build_montage, capture_scenes, optimize_images
@@ -12,6 +13,7 @@ from .gist import publish_gist
 from .lint import check_directory, check_vault
 from .media import Work, capture_workspace, clean_workspace, prepare_video, recover_workspace
 from .obsidian import publish_all, publish_summary
+from .podcast import label_speakers, list_episodes, prepare_podcast, transcribe_workspace
 
 
 def _add_prepare_args(parser: argparse.ArgumentParser) -> None:
@@ -137,6 +139,43 @@ def build_parser() -> argparse.ArgumentParser:
     cfg_set.add_argument("key")
     cfg_set.add_argument("value")
 
+    # Podcast
+    pod = sub.add_parser("podcast", help="List RSS episodes, archive audio-only .mka, diarize, and label speakers")
+    pod_sub = pod.add_subparsers(dest="podcast_cmd", required=True)
+    pod_list = pod_sub.add_parser("list", help="List episodes from an RSS/Atom feed")
+    pod_list.add_argument("source", help="RSS/Atom feed URL or local XML path")
+    pod_list.add_argument("--limit", type=int, default=15)
+
+    pod_prep = pod_sub.add_parser("prepare", help="Prepare audio-only .mka archive, transcript, and speaker diarization")
+    pod_prep.add_argument("source", help="RSS feed, audio URL, video URL, or local audio file")
+    pod_prep.add_argument("--workspace", help="Workspace root override")
+    pod_prep.add_argument("--slug", required=True)
+    pod_prep.add_argument("--episode", default="0", help="Episode index (0=latest) or title substring")
+    for option in ("id", "title", "show", "date", "subtitles", "language", "model"):
+        pod_prep.add_argument(f"--{option}")
+    pod_prep.add_argument("--diarize", choices=["auto", "sherpa-onnx", "tinydiarize", "off"])
+    pod_prep.add_argument("--num-speakers", type=int)
+
+    pod_lbl = pod_sub.add_parser("label", help="Map speaker IDs to names (e.g. SPEAKER_00='Host Name')")
+    pod_lbl.add_argument("directory")
+    pod_lbl.add_argument("mappings", nargs="+", help="SPEAKER_ID=Name pairs")
+
+    # Transcribe / re-diarize existing workspace
+    trn = sub.add_parser("transcribe", help="Run or re-run ASR and speaker diarization on a prepared workspace")
+    trn.add_argument("directory")
+    trn.add_argument("--language")
+    trn.add_argument("--model")
+    trn.add_argument("--diarize", choices=["auto", "sherpa-onnx", "tinydiarize", "off"])
+    trn.add_argument("--num-speakers", type=int)
+
+    # Models status / download
+    mod = sub.add_parser("models", help="Inspect or download local ASR and diarization models")
+    mod_sub = mod.add_subparsers(dest="models_cmd", required=True)
+    mod_sub.add_parser("status", help="Show installed Whisper and sherpa-onnx diarization models")
+    mod_fetch = mod_sub.add_parser("fetch", help="Download local models (currently: diarize)")
+    mod_fetch.add_argument("kind", choices=["diarize"])
+    mod_fetch.add_argument("--force", action="store_true")
+
     return parser
 
 
@@ -209,7 +248,56 @@ def _dispatch(args: argparse.Namespace) -> dict:
             return {"status": "ok", **load_config().to_dict()}
         cfg = set_config_value(args.key, args.value)
         return {"status": "ok", **cfg.to_dict()}
+    if cmd == "podcast":
+        return _dispatch_podcast(args)
+    if cmd == "transcribe":
+        cfg = load_config(whisper_model=args.model, language=args.language, diarize_backend=args.diarize)
+        return transcribe_workspace(
+            Path(args.directory),
+            cfg,
+            language=args.language,
+            model=args.model,
+            diarize=args.diarize,
+            num_speakers=args.num_speakers,
+        )
+    if cmd == "models":
+        cfg = load_config()
+        if args.models_cmd == "status":
+            return models_status(cfg)
+        return fetch_diarize_models(cfg, force=args.force)
     raise SummarizerError(f"Unknown command: {cmd}")
+
+
+def _dispatch_podcast(args: argparse.Namespace) -> dict:
+    sub = args.podcast_cmd
+    if sub == "list":
+        return list_episodes(args.source, limit=args.limit)
+    if sub == "prepare":
+        cfg = load_config(workspace=args.workspace, whisper_model=args.model, language=args.language, diarize_backend=args.diarize)
+        return prepare_podcast(
+            cfg,
+            source=args.source,
+            slug=args.slug,
+            episode=args.episode,
+            ident=args.id,
+            title=args.title,
+            show=args.show,
+            date=args.date,
+            subtitles=args.subtitles,
+            language=args.language,
+            model=args.model,
+            diarize=args.diarize,
+            num_speakers=args.num_speakers,
+        )
+    if sub == "label":
+        mapping: dict[str, str] = {}
+        for item in args.mappings:
+            if "=" not in item:
+                raise SummarizerError(f"Invalid speaker mapping '{item}'; expected SPEAKER_ID=Name")
+            k, _, v = item.partition("=")
+            mapping[k.strip()] = v.strip()
+        return label_speakers(Path(args.directory), mapping)
+    raise SummarizerError(f"Unknown podcast subcommand: {sub}")
 
 
 def _resolve_archive_and_prep(directory: Path) -> tuple[Path, Path, Path | None]:

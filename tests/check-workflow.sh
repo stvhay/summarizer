@@ -84,6 +84,11 @@ reject() {
 }
 bash scripts/verify-archive.sh "$work/with subs.mkv"
 bash scripts/verify-archive.sh "$work/av.mkv" --no-subtitles
+bash scripts/verify-archive.sh "$work/audio.mkv" --audio-only --no-subtitles
+ffmpeg -v error -nostdin -i "$work/audio.mkv" -i "$work/subtitle.srt" -map 0 -map 1 -c copy "$work/audio-subs.mkv"
+bash scripts/verify-archive.sh "$work/audio-subs.mkv" --audio-only
+reject "$work/audio.mkv" --audio-only
+reject "$work/video.mkv" --audio-only --no-subtitles
 reject "$work/av.mkv"
 reject "$work/video.mkv" --no-subtitles
 reject "$work/audio.mkv" --no-subtitles

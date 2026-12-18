@@ -138,8 +138,8 @@ def packet_hash(path: Path, index: int, timing: bool = True) -> str:
 def same_media(original: Path, candidate: Path, acquisition: bool = False, deep: bool = True) -> None:
     """Verify two media containers share duration bounds, stream properties, and packet hashes."""
     before, after = ffprobe_info(original), ffprobe_info(candidate)
-    # Initial container remux may shift negative timestamps (e.g. AAC priming).
-    tolerance = 1.0 if acquisition else 0.05
+    # Initial container remux may shift negative timestamps (e.g. AAC priming); audio-only MKA rounds up by ~1 frame.
+    tolerance = 1.0 if acquisition else (0.15 if original.suffix == ".mka" else 0.05)
     dur_before = float(before["format"]["duration"])
     dur_after = float(after["format"]["duration"])
     require(abs(dur_before - dur_after) <= tolerance, "Archive duration changed")
