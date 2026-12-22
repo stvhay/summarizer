@@ -4,7 +4,7 @@
 
 ## Work item and plan
 
-<!-- Link Bead/GitHub issue and .pi/plans/ plan when present.
+<!-- Link GitHub issue or docs/plans/ doc when present.
      Small fixes can describe scope here without a separate plan. -->
 
 ## Verification

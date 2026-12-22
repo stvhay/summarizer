@@ -17,9 +17,6 @@ result
 # Working documents (local plans)
 docs/plans/
 
-# Project memory
-MEMORY.md
-
 # Python packaging & test caches
 *.egg-info/
 __pycache__/
