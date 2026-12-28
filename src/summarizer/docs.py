@@ -705,6 +705,8 @@ class _AnchorOffsetParser(HTMLParser):
 
 def _slice_xhtml_fragment(html_str: str, start_frag: str | None, end_frag: str | None) -> str:
     """Slice XHTML between anchor id/name markers in linear time via HTMLParser."""
+    if start_frag and end_frag == start_frag:
+        end_frag = None
     targets = {f for f in (start_frag, end_frag) if f}
     if not targets:
         return html_str
@@ -713,7 +715,7 @@ def _slice_xhtml_fragment(html_str: str, start_frag: str | None, end_frag: str |
     parser.close()
     start_pos = parser.offsets.get(start_frag, 0) if start_frag else 0
     end_pos = parser.offsets.get(end_frag, len(html_str)) if end_frag else len(html_str)
-    if end_pos <= start_pos:
+    if end_pos < start_pos:
         end_pos = len(html_str)
     return html_str[start_pos:end_pos]
 
@@ -842,7 +844,11 @@ def extract_epub_chapter(
 
     entry = toc[selected_idx]
     start_sp = entry["spine_index"]
-    next_entry = toc[selected_idx + 1] if selected_idx + 1 < len(toc) else None
+    start_key = (start_sp, entry.get("fragment"))
+    next_entry = next(
+        (later for later in toc[selected_idx + 1 :] if (later["spine_index"], later.get("fragment")) != start_key),
+        None,
+    )
     same_file_next = next_entry is not None and next_entry["spine_index"] == start_sp
     if same_file_next:
         spine_slice = info["spine"][start_sp : start_sp + 1]

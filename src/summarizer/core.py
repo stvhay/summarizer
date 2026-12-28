@@ -15,7 +15,7 @@ import socket
 import ssl
 import subprocess
 import tempfile
-from urllib.parse import unquote_plus, urlparse, urlunparse
+from urllib.parse import parse_qsl, unquote, unquote_plus, urlencode, urlparse, urlunparse
 import urllib.request
 
 FFMPEG = ["ffmpeg", "-v", "error", "-nostdin", "-n"]
@@ -32,13 +32,25 @@ TEXT_EXTS = {".md", ".markdown", ".txt", ".rst"}
 _SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _SECRET_QUERY_KEYS = {
-    "auth", "authkey", "token", "access_token", "id_token", "refresh_token",
-    "key", "apikey", "api_key", "secret", "sig", "signature", "hmac",
-    "hdnea", "hdnts", "sid", "pass",
-    "x-amz-signature", "x-amz-credential", "x-amz-security-token",
-    "expires", "policy", "key-pair-id", "password", "passwd", "session", "jwt",
+    "auth", "authkey", "token", "accesstoken", "idtoken", "refreshtoken",
+    "key", "apikey", "accesskey", "privatekey", "subscriptionkey",
+    "secret", "sig", "signature", "hmac",
+    "hdnea", "hdnts", "sid", "session", "sessionid", "jsessionid", "phpsessid",
+    "pass", "passwd", "password", "pwd", "authorization",
+    "expires", "policy", "keypairid", "jwt", "credential", "credentials",
+    "xamzsignature", "xamzcredential", "xamzsecuritytoken",
 }
-_URL_SCAN_RE = re.compile(r"https?://[^\s<>\"`]+", re.IGNORECASE)
+_SECRET_KEY_SUBSTRINGS = (
+    "signature", "token", "secret", "apikey", "accesskey", "privatekey",
+    "authkey", "subscriptionkey", "passwd", "password", "credential",
+    "amz", "goog", "hdnea", "hdnts", "hmac", "sessionid", "jsessionid",
+    "authorization",
+)
+_ANGLE_URL_RE = re.compile(r"<((?:https?:/{1,2}|https?:\\{1,2}|//)[^<>\r\n]+)>", re.IGNORECASE)
+_URL_SCAN_RE = re.compile(r"(?:https?:/{1,2}|https?:\\{1,2}|(?<=[\(\[\s\"'=])//)[^\s<>\"`]+", re.IGNORECASE)
+_HTML_ATTR_URL_RE = re.compile(r"""\b(?:href|src|cite|srcset)\s*=\s*(?:"([^"]*)"|'([^']*)')""", re.IGNORECASE)
+_BACKSTOP_SECRET_RE = re.compile(r"(?<=\S)[?&;#]([A-Za-z0-9_.%\\-]{1,64})=")
+_URL_ENTITY_RE = re.compile(r"&(amp|#(\d+)|#x([0-9a-fA-F]+));", re.IGNORECASE)
 _MD_ESC_RE = re.compile(r"\\([!\"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~])")
 
 
@@ -46,13 +58,35 @@ def _unescape_md(raw: str) -> str:
     return _MD_ESC_RE.sub(r"\1", raw)
 
 
+def _unescape_url_entities(text: str) -> str:
+    def repl(match: re.Match[str]) -> str:
+        if match.group(2):
+            cp = int(match.group(2), 10)
+            return chr(cp) if 0 <= cp <= 0x10FFFF else match.group(0)
+        if match.group(3):
+            cp = int(match.group(3), 16)
+            return chr(cp) if 0 <= cp <= 0x10FFFF else match.group(0)
+        return "&"
+
+    return _URL_ENTITY_RE.sub(repl, text)
+
+
+def _normalize_url_scheme(raw: str) -> str:
+    text = raw.strip()
+    m = re.match(r"^(https?):(?:\\{1,2}|/{1,2})", text, re.IGNORECASE)
+    if m:
+        return f"{m.group(1).lower()}://{text[m.end():]}"
+    if text.startswith("//"):
+        return f"https:{text}"
+    return text
+
+
 def _is_secret_query_key(key: str) -> bool:
     norm = unquote_plus(_unescape_md(key)).strip().lower()
     if "%" in norm:
         norm = unquote_plus(norm).strip().lower()
-    return norm in _SECRET_QUERY_KEYS or any(
-        frag in norm for frag in ("signature", "token", "secret", "apikey", "api_key", "passwd", "password", "credential", "amz-", "authkey", "goog-", "hdnea", "hdnts", "hmac")
-    )
+    compact = re.sub(r"[-_.]+", "", norm)
+    return compact in _SECRET_QUERY_KEYS or any(frag in compact for frag in _SECRET_KEY_SUBSTRINGS)
 
 
 def _split_kv_pairs(raw: str) -> list[tuple[str, str]]:
@@ -65,37 +99,51 @@ def _split_kv_pairs(raw: str) -> list[tuple[str, str]]:
     return pairs
 
 
-def _filter_raw_kv(raw: str, sep: str, *, split_pattern: str) -> str:
+def _value_is_secret(val: str, _depth: int = 0) -> bool:
+    if _depth >= 2 or not val:
+        return False
+    decoded = unquote_plus(_unescape_md(_unescape_url_entities(val))).strip()
+    if re.match(r"^(?:https?:/{1,2}|https?:\\{1,2}|//)", decoded, re.IGNORECASE):
+        if is_secret_url(decoded, _depth=_depth + 1):
+            return True
+    if "%" in decoded:
+        decoded2 = unquote_plus(decoded).strip()
+        if re.match(r"^(?:https?:/{1,2}|https?:\\{1,2}|//)", decoded2, re.IGNORECASE):
+            if is_secret_url(decoded2, _depth=_depth + 1):
+                return True
+    return False
+
+
+def _filter_raw_kv(raw: str, sep: str, *, split_pattern: str = r"[&;]") -> str:
     kept: list[str] = []
     for part in re.split(split_pattern, raw):
         if not part:
             continue
-        k, _, _ = part.partition("=")
-        if not _is_secret_query_key(k):
+        k, _, v = part.partition("=")
+        if not _is_secret_query_key(k) and not _value_is_secret(v):
             kept.append(part)
     return sep.join(kept)
 
 
 def _trim_url_candidate(raw: str) -> str:
-    candidate = raw.rstrip(".,;'\"")
-    while candidate.endswith(")") and candidate.count(")") > candidate.count("("):
-        candidate = candidate[:-1].rstrip(".,;'\"")
-    while candidate.endswith("]") and candidate.count("]") > candidate.count("["):
-        candidate = candidate[:-1].rstrip(".,;'\"")
-    return candidate
-
-
-class _HrefSrcScanner(HTMLParser):
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
-        self.urls: list[str] = []
-
-    def handle_starttag(self, _tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        for k, v in attrs:
-            if k.lower() in ("href", "src") and v:
-                cleaned = re.sub(r"[\r\n\t]+", "", v).strip()
-                if cleaned.lower().startswith(("http://", "https://")):
-                    self.urls.append(cleaned)
+    open_p = raw.count("(")
+    close_p = raw.count(")")
+    open_b = raw.count("[")
+    close_b = raw.count("]")
+    end = len(raw)
+    while end > 0:
+        ch = raw[end - 1]
+        if ch in ".,;'\"":
+            end -= 1
+        elif ch == ")" and close_p > open_p:
+            close_p -= 1
+            end -= 1
+        elif ch == "]" and close_b > open_b:
+            close_b -= 1
+            end -= 1
+        else:
+            break
+    return raw[:end]
 
 
 class SummarizerError(ValueError):
@@ -232,102 +280,130 @@ def allow_private_net() -> bool:
 
 
 def redact_url(url: str) -> str:
-    """Return scheme://host[:port]/clean_path with userinfo, params, query, and fragment redacted."""
-    cleaned = html_lib.unescape(url.strip())
+    """Return only scheme://host (never userinfo, path, params, query, fragment, or invalid ports)."""
+    cleaned = _normalize_url_scheme(_unescape_md(_unescape_url_entities(url.strip())))
     try:
         parsed = urlparse(cleaned)
+        host = parsed.hostname or ""
+        _ = parsed.port
     except ValueError:
-        return "<malformed-url-redacted>"
-    host = parsed.hostname or ""
+        return "<redacted-url>"
     if not parsed.scheme or not host:
-        return "<malformed-url-redacted>"
+        return "<redacted-url>"
     if ":" in host and not host.startswith("["):
         host = f"[{host}]"
-    netloc = f"{host}:{parsed.port}" if parsed.port else host
-    clean_segs = [
-        (seg.partition(";")[0] + ";[REDACTED]") if ";" in seg else seg
-        for seg in parsed.path.split("/")
-    ]
-    out = f"{parsed.scheme}://{netloc}{'/'.join(clean_segs)}"
-    if parsed.params:
-        out += ";[REDACTED]"
-    if parsed.query:
-        out += "?[REDACTED]"
-    if parsed.fragment:
-        out += "#[REDACTED]"
-    return out
+    return f"{parsed.scheme}://{host}"
 
 
-def is_secret_url(url: str) -> bool:
-    """Return True if URL carries userinfo credentials or secret query/path/fragment parameters."""
-    cleaned = _unescape_md(html_lib.unescape(url.strip()))
+def is_secret_url(url: str, _depth: int = 0) -> bool:
+    """Return True if URL carries credentials, secret query/path/fragment params, or nested secret URLs."""
+    cleaned = _normalize_url_scheme(_unescape_md(_unescape_url_entities(url.strip())))
     try:
         parsed = urlparse(cleaned)
+        _ = parsed.port
     except ValueError:
         _, sep, rest = cleaned.partition("://")
         if not sep:
             return False
-        authority = re.split(r"[/?#]", rest, maxsplit=1)[0]
-        if "@" in authority:
+        before_qf = re.split(r"[?#]", rest, maxsplit=1)[0]
+        authority = before_qf.split("/", 1)[0]
+        if "@" in authority or (":" in authority and "@" in before_qf):
             return True
         param_match = re.search(r"[;?#]", rest)
         if not param_match:
             return False
         tail = rest[param_match.end():]
-        return any(_is_secret_query_key(k) for k, _ in _split_kv_pairs(re.sub(r"[?#]", "&", tail)))
+        return any(
+            _is_secret_query_key(k) or _value_is_secret(v, _depth)
+            for k, v in _split_kv_pairs(re.sub(r"[?#]", "&", tail))
+        )
     if parsed.username or parsed.password:
         return True
     for seg in parsed.path.split("/"):
-        if ";" in seg:
-            if any(_is_secret_query_key(k) for k, _ in _split_kv_pairs(seg.partition(";")[2])):
-                return True
-    for blob in (parsed.query, parsed.params, parsed.fragment):
-        if blob and any(_is_secret_query_key(k) for k, _ in _split_kv_pairs(blob)):
+        for variant in (seg, unquote(seg)):
+            if ";" in variant:
+                if any(
+                    _is_secret_query_key(k) or _value_is_secret(v, _depth)
+                    for k, v in _split_kv_pairs(variant.partition(";")[2])
+                ):
+                    return True
+    for blob in (parsed.query, parsed.params, re.sub(r"[?#]", "&", parsed.fragment)):
+        if blob and any(
+            _is_secret_query_key(k) or _value_is_secret(v, _depth)
+            for k, v in _split_kv_pairs(blob)
+        ):
             return True
     return False
 
 
 def find_secret_urls(text: str) -> list[str]:
-    """Scan full text (including bare URLs, HTML attrs, autolinks, and code spans) for secret URLs."""
-    unescaped = html_lib.unescape(text)
+    """Statelessly scan raw, Markdown-unescaped, and entity-decoded text for secret URLs and params."""
+    views: list[str] = []
+    for candidate_view in (text, _unescape_md(text), _unescape_url_entities(text)):
+        if candidate_view not in views:
+            views.append(candidate_view)
     found: list[str] = []
-    for raw_match in _URL_SCAN_RE.findall(unescaped):
-        candidate = _trim_url_candidate(raw_match)
-        if is_secret_url(candidate):
-            found.append(candidate)
-    scanner = _HrefSrcScanner()
-    scanner.feed(text)
-    scanner.close()
-    for attr_url in scanner.urls:
-        if is_secret_url(attr_url) and attr_url not in found:
-            found.append(attr_url)
+    for view in views:
+        for angle_match in _ANGLE_URL_RE.findall(view):
+            candidate = angle_match.strip()
+            if is_secret_url(candidate) and candidate not in found:
+                found.append(candidate)
+        for raw_match in _URL_SCAN_RE.findall(view):
+            candidate = _trim_url_candidate(raw_match)
+            if is_secret_url(candidate) and candidate not in found:
+                found.append(candidate)
+        for attr_match in _HTML_ATTR_URL_RE.finditer(view):
+            raw_val = attr_match.group(1) if attr_match.group(1) is not None else attr_match.group(2)
+            collapsed = re.sub(r"[\r\n\t]+", "", raw_val).strip()
+            attr_name = attr_match.group(0).split("=", 1)[0].strip().lower()
+            parts = (p.strip().split()[0] for p in collapsed.split(",") if p.strip()) if attr_name == "srcset" else (collapsed,)
+            for part in parts:
+                if re.match(r"^(?:https?:/{1,2}|https?:\\{1,2}|//)", part, re.IGNORECASE):
+                    if is_secret_url(part) and part not in found:
+                        found.append(part)
+        for key in _BACKSTOP_SECRET_RE.findall(view):
+            if _is_secret_query_key(key):
+                if "<secret-parameter>" not in found:
+                    found.append("<secret-parameter>")
+                break
     return found
 
 
 def sanitize_public_url(url: str | None) -> str | None:
-    """Strip credentials, secret query/path params, and secret fragments; return None for non-HTTP(S)."""
+    """Strip credentials, secret query/path params, nested secret URLs, and secret fragments."""
     if not url or not isinstance(url, str):
         return None
-    cleaned = html_lib.unescape(url.strip())
+    cleaned = _unescape_url_entities(url.strip())
     if not is_http_url(cleaned):
         return None
-    parsed = urlparse(cleaned)
+    try:
+        parsed = urlparse(cleaned)
+        port = parsed.port
+    except ValueError:
+        return None
     host = parsed.hostname or ""
+    if not host:
+        return None
     if ":" in host and not host.startswith("["):
         host = f"[{host}]"
-    netloc = f"{host}:{parsed.port}" if parsed.port else host
+    netloc = f"{host}:{port}" if port else host
     clean_segs: list[str] = []
     for seg in parsed.path.split("/"):
-        if ";" in seg:
-            head, _, tail = seg.partition(";")
-            kept = _filter_raw_kv(tail, ";", split_pattern=r";")
+        work_seg = re.sub(r"%3[bB]", ";", seg) if (";" not in seg and ";" in unquote(seg)) else seg
+        if ";" in work_seg:
+            head, _, tail = work_seg.partition(";")
+            kept = _filter_raw_kv(tail, ";", split_pattern=r"[&;]")
             clean_segs.append(f"{head};{kept}" if kept else head)
         else:
             clean_segs.append(seg)
     filtered_q = _filter_raw_kv(parsed.query, "&", split_pattern=r"[&;]")
-    filtered_p = _filter_raw_kv(parsed.params, ";", split_pattern=r";")
-    frag = "" if (parsed.fragment and any(_is_secret_query_key(k) for k, _ in _split_kv_pairs(parsed.fragment))) else parsed.fragment
-    return urlunparse((parsed.scheme, netloc, "/".join(clean_segs), filtered_p, filtered_q, frag))
+    filtered_p = _filter_raw_kv(parsed.params, ";", split_pattern=r"[&;]")
+    frag_blob = re.sub(r"[?#]", "&", parsed.fragment)
+    frag_secret = bool(
+        parsed.fragment
+        and any(_is_secret_query_key(k) or _value_is_secret(v) for k, v in _split_kv_pairs(frag_blob))
+    )
+    return urlunparse((parsed.scheme, netloc, "/".join(clean_segs), filtered_p, filtered_q, "" if frag_secret else parsed.fragment))
 
 
 def is_http_url(raw: str) -> bool:

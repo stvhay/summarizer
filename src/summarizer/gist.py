@@ -94,6 +94,12 @@ def _load_public_meta(source_dir: Path) -> dict:
     return meta
 
 
+def _safe_local_label(raw: str) -> str:
+    if any(tok in raw for tok in ("://", "//", "?", ";", "@", "\\")) or is_secret_url(raw):
+        return "<redacted-target>"
+    return raw.partition("#")[0]
+
+
 def adapt_for_gist(md_path: Path, source_dir: Path) -> tuple[str, list[Path], str]:
     """Validate and convert YAML/legacy note to Gist Markdown with flat images and sanitized URLs."""
     src_dir = safe_path(source_dir)
@@ -163,15 +169,16 @@ def adapt_for_gist(md_path: Path, source_dir: Path) -> tuple[str, list[Path], st
             if target.startswith("#") or target.startswith("mailto:"):
                 continue
             if is_http_url(target):
-                require(not is_secret_url(target), f"Refusing to publish signed or credentialed URL to Gist: {redact_url(target)}")
+                if is_secret_url(target):
+                    require(False, f"Refusing to publish signed or credentialed URL to Gist: {redact_url(target)}")
                 continue
             unquoted = unquote(target.partition("#")[0])
             raw_rel = Path(unquoted)
-            require(not raw_rel.is_absolute(), f"Refused absolute local path in Gist publish: {unquoted}")
+            require(not raw_rel.is_absolute(), f"Refused absolute local path in Gist publish: {_safe_local_label(target)}")
             resolved = contained_path(src_dir, os.path.normpath((note_rel_dir / raw_rel).as_posix()))
             if not resolved.exists():
                 if bang == "!":
-                    raise ValueError(f"Missing referenced image for Gist: {unquoted}")
+                    raise ValueError(f"Missing referenced image for Gist: {_safe_local_label(target)}")
                 continue
             require(resolved.is_file(), f"Non-file target refused for Gist: {unquoted}")
             require(

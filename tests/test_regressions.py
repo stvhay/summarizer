@@ -23,13 +23,32 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from summarizer.config import load_config, set_config_value
-from summarizer.core import SummarizerError, _is_public_ip, fetch_url, sanitize_public_url
+from summarizer.core import SummarizerError, _is_public_ip, _trim_url_candidate, fetch_url, sanitize_public_url
 from summarizer.docs import _slice_xhtml_fragment, extract_epub_chapter, extract_recipe_html, pdf_detect_toc
 from summarizer.frontmatter import dump_frontmatter, parse_markdown
 from summarizer.gist import adapt_for_gist
 from summarizer.manifest import Item, clean_item
-from summarizer.media import _finalize_media_transcript, embed_chapters, ffprobe_info, packet_hash
-from summarizer.subtitles import Cue, dedupe_rolling_cues, detect_diarization, parse_podcast_json, parse_srt, parse_vtt
+from summarizer.media import (
+    _finalize_media_transcript,
+    acquire_media,
+    canonical_source_digest,
+    embed_chapters,
+    ffprobe_info,
+    packet_hash,
+    relabel_item_speakers,
+    retranscribe_item,
+    source_matches_identity,
+)
+from summarizer.subtitles import (
+    Cue,
+    dedupe_rolling_cues,
+    detect_diarization,
+    parse_podcast_json,
+    parse_srt,
+    parse_vtt,
+    validate_speaker_name,
+)
+from summarizer.visuals import optimize_images
 from summarizer.asr import DiarizeSegment, align_speakers
 
 
@@ -667,3 +686,241 @@ class RegressionsTest(unittest.TestCase):
             dup_out = tmp / "opt-dup"
             run_cli("visuals", "optimize", s_space, s_dash, "--out", dup_out, "--names", "a.png", "A.png", ok=False, env=env)
             self.assertFalse(dup_out.exists())
+
+    def test_round4_url_security_redaction_and_linear_trim(self) -> None:
+        import time
+
+        t0 = time.monotonic()
+        trimmed = _trim_url_candidate("https://e.com/a?x=1" + ")" * 80000)
+        self.assertEqual(trimmed, "https://e.com/a?x=1")
+        self.assertLess(time.monotonic() - t0, 1.0)
+
+        self.assertEqual(sanitize_public_url("https://e.com/a;v=1&token=SECRET"), "https://e.com/a;v=1")
+        self.assertEqual(sanitize_public_url("https://e.com/a?x=1&copy=2"), "https://e.com/a?x=1&copy=2")
+        self.assertEqual(sanitize_public_url("https://e.com/a?api-key=SECRET&ok=1"), "https://e.com/a?ok=1")
+        self.assertEqual(sanitize_public_url("https://e.com/a%3Btoken=SECRET/b"), "https://e.com/a/b")
+        self.assertEqual(sanitize_public_url("https://e.com/page?u=https%3A%2F%2Fe.com%2Fa%3Fsig%3DSECRET&ok=1"), "https://e.com/page?ok=1")
+        self.assertEqual(sanitize_public_url("https://e.com/page#/r?sig=SECRET"), "https://e.com/page")
+
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw).resolve()
+            gdir = tmp / "gist-r4"
+            gdir.mkdir()
+            cases = [
+                ("esc_colon.md", "SECRETVAL", "[x](https\\://e.com/a?token=SECRETVAL)\n"),
+                ("esc_slash.md", "SECRETVAL", "[x](https:\\/\\/e.com/a?token=SECRETVAL)\n"),
+                ("angle_sp.md", "SECRETVAL", "[x](<https://e.com/a?q=a b&token=SECRETVAL>)\n"),
+                ("ent_quot.md", "SECRETVAL", "<https://e.com/a?q=&quot;x&quot;&token=SECRETVAL>\n"),
+                ("after_script.md", "SECRETVAL", '`<script>`\n<a href="https://e.com/a?x=1&\ntoken=SECRETVAL">x</a>\n'),
+                ("after_textarea.md", "SECRETVAL", '`<textarea>`\n<a href="https://e.com/a?x=1&\ntoken=SECRETVAL">x</a>\n'),
+                ("after_comment.md", "SECRETVAL", '`<!--`\n<a href="https://e.com/a?x=1&\ntoken=SECRETVAL">x</a>\n'),
+                ("proto_rel_attr.md", "SECRETVAL", '<a href="//e.com/a?token=SECRETVAL">x</a>\n'),
+                ("one_slash.md", "SECRETVAL", "https:/e.com/a?token=SECRETVAL\n"),
+                ("bslash.md", "SECRETVAL", "https:\\\\e.com/a?token=SECRETVAL\n"),
+                ("cite_nl.md", "SECRETVAL", '<q cite="https://e.com/a?x=1&\ntoken=SECRETVAL">q</q>\n'),
+                ("srcset_nl.md", "SECRETVAL", '<img srcset="https://e.com/a.png?x=1&\ntoken=SECRETVAL 2x">\n'),
+                ("api_dash.md", "SECRETVAL", "https://e.com/a?api-key=SECRETVAL\n"),
+                ("access_key.md", "SECRETVAL", "https://e.com/a?access_key=SECRETVAL\n"),
+                ("auth_key.md", "SECRETVAL", "https://e.com/a?auth_key=SECRETVAL\n"),
+                ("private_key.md", "SECRETVAL", "https://e.com/a?private_key=SECRETVAL\n"),
+                ("sub_key.md", "SECRETVAL", "https://e.com/a?subscription-key=SECRETVAL\n"),
+                ("sess_id.md", "SECRETVAL", "https://e.com/a?session_id=SECRETVAL\n"),
+                ("jsess.md", "SECRETVAL", "https://e.com/a;jsessionid=SECRETVAL\n"),
+                ("pwd.md", "SECRETVAL", "https://e.com/a?pwd=SECRETVAL\n"),
+                ("authz.md", "SECRETVAL", "https://e.com/a?authorization=SECRETVAL\n"),
+                ("nested.md", "SECRETVAL", "https://e.com/?u=https%3A%2F%2Fe.com%2Fa%3Fsig%3DSECRETVAL\n"),
+                ("frag_route.md", "SECRETVAL", "https://e.com/#/r?sig=SECRETVAL\n"),
+                ("enc_semi.md", "SECRETVAL", "https://e.com/a%3Btoken=SECRETVAL/b\n"),
+                ("bad_port_cred.md", "SECRETVAL", "https://u:SECRETVAL/x@e.com/a\n"),
+                ("bad_port_tok.md", "SECRETVAL", "https://u:SECRETVAL/x@e.com/a?token=1\n"),
+                ("path_tok.md", "SECRETVAL", "https://e.com/a/token=SECRETVAL/b?sig=1\n"),
+                ("proto_local.md", "SECRETVAL", "[x](//e.com/a?token=SECRETVAL)\n"),
+                ("img_esc.md", "SECRETVAL", "![x](https\\://e.com/a?token=SECRETVAL)\n"),
+            ]
+            for fname, secret_val, body in cases:
+                note = gdir / fname
+                note.write_text("# T\n\n" + body)
+                with self.assertRaises((SummarizerError, ValueError), msg=fname) as ctx:
+                    adapt_for_gist(note, gdir)
+                self.assertNotIn(secret_val, str(ctx.exception), fname)
+
+            ok_doc = gdir / "port_doc.md"
+            ok_doc.write_text("# T\n\nSee [docs](http://localhost:PORT/docs).\n")
+            rendered, _, _ = adapt_for_gist(ok_doc, gdir)
+            self.assertIn("http://localhost:PORT/docs", rendered)
+
+    def test_round4_podcast_upgrade_legacy_provenance_and_truncated_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw).resolve()
+            ws = tmp / "local"
+            env = {"SUMMARIZER_CONFIG": str(tmp / "cfg.toml"), "SUMMARIZER_ALLOW_PRIVATE_NET": "1"}
+            cfg = load_config()
+
+            # Legacy feed provenance: same feed matches, different feed B rejected, missing provenance rejected.
+            legacy_entry = {"id": "ep1-old", "kind": "podcast", "episode_guid": "ep1", "source": "https://example.com/feed-a.xml"}
+            self.assertTrue(
+                source_matches_identity(legacy_entry, source="https://example.com/feed-a.xml", source_digest=canonical_source_digest("https://example.com/feed-a.xml"), feed_digest=canonical_source_digest("https://example.com/feed-a.xml"), episode_guid="ep1")
+            )
+            self.assertFalse(
+                source_matches_identity(legacy_entry, source="https://example.com/feed-b.xml", source_digest=canonical_source_digest("https://example.com/feed-b.xml"), feed_digest=canonical_source_digest("https://example.com/feed-b.xml"), episode_guid="ep1")
+            )
+            no_prov = {"id": "ep1-noprov", "kind": "podcast", "episode_guid": "ep1", "source": "podcast:ep1-noprov"}
+            self.assertFalse(
+                source_matches_identity(no_prov, source="https://example.com/feed-a.xml", source_digest=canonical_source_digest("https://example.com/feed-a.xml"), feed_digest=canonical_source_digest("https://example.com/feed-a.xml"), episode_guid="ep1")
+            )
+
+            # Legacy unsigned URL normalized with '+' matches '%20'.
+            leg_plus = {"id": "url-plus", "kind": "web", "source": "https://example.com/search?q=a+b"}
+            self.assertTrue(
+                source_matches_identity(leg_plus, source="https://example.com/search?q=a%20b", source_digest=canonical_source_digest("https://example.com/search?q=a%20b"))
+            )
+
+            # Upgrade from c98d0d4 manifest keeps existing podcast ID (ready & interrupted) and recovers truncated archive.
+            site = tmp / "upg-site"
+            site.mkdir()
+            make_audio(site / "ep.mp3", duration=2.0)
+            (site / "ep.srt").write_text("1\n00:00:00,000 --> 00:00:01,500\nUpgrade line.\n")
+            with patch.dict(os.environ, {"SUMMARIZER_ALLOW_PRIVATE_NET": "1"}):
+                with LocalServer(site) as srv:
+                    feed_url = f"{srv.url}/feed.xml"
+                    feed_dig = canonical_source_digest(feed_url)
+                    ep = {
+                        "title": "Ep One",
+                        "guid": "ep1",
+                        "audio_url": f"{srv.url}/ep.mp3",
+                        "transcripts": [{"url": f"{srv.url}/ep.srt", "type": "application/srt"}],
+                    }
+                    upg_dir = ws / "summaries" / "upg-pod"
+                    upg_dir.mkdir(parents=True)
+                    trunc = upg_dir / "ep1-f56865fe.mka"
+                    trunc.write_bytes(b"corrupt")
+                    (upg_dir / "manifest.json").write_text(json.dumps({
+                        "version": 1, "kind": "podcast", "slug": "upg-pod", "ready": False, "files": {},
+                        "sources": [{
+                            "id": "ep1-f56865fe", "kind": "podcast", "source": "podcast:ep1-f56865fe",
+                            "source_digest": feed_dig, "episode_guid": "ep1",
+                            "archive": "ep1-f56865fe.mka", "ready": False,
+                        }],
+                    }))
+                    with Item.open(upg_dir, readonly=False) as upg_item:
+                        res = acquire_media(upg_item, cfg, source=feed_url, audio_only=True, feed_episode=ep, feed_info={"show": "S"})
+                    self.assertEqual(res["id"], "ep1-f56865fe")
+                    self.assertTrue(res["ready"])
+                    self.assertTrue(res["archive_verified"])
+                    self.assertEqual(run_cli("check", upg_dir, env=env)["status"], "ok")
+
+                    # Re-running ready upgraded item reuses exact same ID.
+                    with Item.open(upg_dir, readonly=False) as upg_item2:
+                        res2 = acquire_media(upg_item2, cfg, source=feed_url, audio_only=True, feed_episode=ep, feed_info={"show": "S"})
+                    self.assertEqual(res2["id"], "ep1-f56865fe")
+
+            # retranscribe_item completes pending (ready=False, archive_verified=True) source.
+            vid = make_video(tmp / "pend.mkv", duration=2.0)
+            srt = tmp / "pend.srt"
+            srt.write_text("1\n00:00:00,000 --> 00:00:01,500\nPending fixed.\n")
+            ing = run_cli("ingest", vid, "--workspace", ws, "--slug", "pend-fix", "--subtitles", srt, env=env)
+            pdir = Path(ing["directory"])
+            mf_path = pdir / "manifest.json"
+            mf = json.loads(mf_path.read_text())
+            mf["ready"] = False
+            mf["sources"][0]["ready"] = False
+            mf_path.write_text(json.dumps(mf))
+            re_res = retranscribe_item(pdir, cfg, diarize="off", reuse_transcript=True)
+            self.assertTrue(re_res["source"]["ready"])
+            self.assertEqual(run_cli("check", pdir, env=env)["status"], "ok")
+
+    def test_round4_rollback_through_save_and_partial_restore(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw).resolve()
+            ws = tmp / "local"
+            env = {"SUMMARIZER_CONFIG": str(tmp / "cfg.toml")}
+            cfg = load_config()
+            vid = make_video(tmp / "r4rb.mkv", duration=2.0)
+            srt = tmp / "r4rb.srt"
+            srt.write_text("1\n00:00:00,000 --> 00:00:01,500\nSPEAKER_00: Original.\n")
+            ing = run_cli("ingest", vid, "--workspace", ws, "--slug", "r4-rollback", "--subtitles", srt, env=env)
+            rdir = Path(ing["directory"])
+            orig_arch = (rdir / ing["archive"]).read_bytes()
+            orig_srt = (rdir / ing["subtitles"]).read_bytes()
+            orig_txt = (rdir / ing["transcript"]).read_bytes()
+            orig_mf = (rdir / "manifest.json").read_text()
+
+            # 1. item.save() failure in relabel_item_speakers rolls back all durable files and manifest.
+            with patch.object(Item, "save", side_effect=OSError("save failed")):
+                with self.assertRaises(OSError):
+                    relabel_item_speakers(rdir, {"SPEAKER_00": "Alice"})
+            self.assertEqual((rdir / ing["archive"]).read_bytes(), orig_arch)
+            self.assertEqual((rdir / ing["subtitles"]).read_bytes(), orig_srt)
+            self.assertEqual((rdir / ing["transcript"]).read_bytes(), orig_txt)
+            self.assertEqual((rdir / "manifest.json").read_text(), orig_mf)
+            self.assertEqual(run_cli("check", rdir, env=env)["status"], "ok")
+
+            # 2. item.save() failure in retranscribe_item also rolls back cleanly.
+            with patch.object(Item, "save", side_effect=OSError("save failed")):
+                with self.assertRaises(OSError):
+                    retranscribe_item(rdir, cfg, diarize="off", reuse_transcript=True)
+            self.assertEqual((rdir / ing["archive"]).read_bytes(), orig_arch)
+            self.assertEqual((rdir / "manifest.json").read_text(), orig_mf)
+            self.assertEqual(run_cli("check", rdir, env=env)["status"], "ok")
+
+            # 3. Partial restore failure keeps the un-restored backup while still restoring SRT and transcript.
+            real_replace = os.replace
+            target_arch = rdir / ing["archive"]
+            target_txt = rdir / ing["transcript"]
+
+            def fail_txt_and_arch_restore(src_p, dst_p):
+                if Path(dst_p) == target_txt and Path(src_p).name.startswith(".tmp-"):
+                    raise OSError("txt replace fail")
+                if Path(dst_p) == target_arch and Path(src_p).name.startswith(".bak-"):
+                    raise OSError("arch restore fail")
+                return real_replace(src_p, dst_p)
+
+            with Item.open(rdir, readonly=False) as item:
+                with patch("summarizer.media.os.replace", side_effect=fail_txt_and_arch_restore):
+                    with self.assertRaises(OSError):
+                        _finalize_media_transcript(item, target_arch, [Cue(0, 1500, "New text.")], ident=ing["id"], out_dir=rdir)
+            self.assertEqual((rdir / ing["subtitles"]).read_bytes(), orig_srt)
+            self.assertEqual((rdir / ing["transcript"]).read_bytes(), orig_txt)
+            retained = list(rdir.glob(f".bak-{ing['id']}.*"))
+            self.assertEqual([p.name for p in retained], [f".bak-{ing['id']}{target_arch.suffix}"])
+            self.assertEqual(retained[0].read_bytes(), orig_arch)
+
+    def test_round4_epub_boundaries_speakers_and_optimize_input_guard(self) -> None:
+        # 1. Offset-zero end anchor returns empty; duplicate consecutive anchors skip to next distinct anchor.
+        self.assertEqual(_slice_xhtml_fragment('<h1 id="next">Next</h1><p>Body</p>', None, "next"), "")
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw).resolve()
+            ep = tmp / "dup_anchor.epub"
+            with zipfile.ZipFile(ep, "w") as zf:
+                zf.writestr("mimetype", "application/epub+zip")
+                zf.writestr("META-INF/container.xml", '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>')
+                zf.writestr("content.opf", '<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Dup</dc:title></metadata><manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/><item id="s" href="s.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="s"/></spine></package>')
+                zf.writestr("nav.xhtml", '<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body><nav epub:type="toc"><ol><li><a href="s.xhtml#a">A1</a></li><li><a href="s.xhtml#a">A2</a></li><li><a href="s.xhtml#b">B</a></li></ol></nav></body></html>')
+                zf.writestr("s.xhtml", '<html><body><h1 id="a">A</h1><p>Alpha body.</p><h1 id="b">B</h1><p>Beta body.</p></body></html>')
+            ch1 = extract_epub_chapter(ep, chapter=1)
+            ch2 = extract_epub_chapter(ep, chapter=2)
+            self.assertIn("Alpha body", ch1["text"])
+            self.assertNotIn("Beta body", ch1["text"])
+            self.assertIn("Alpha body", ch2["text"])
+            self.assertNotIn("Beta body", ch2["text"])
+
+            # 2. Speaker validation and SRT parsing parity.
+            for bad in ("Step 1", "Step1", "Step2", "Note 3"):
+                with self.assertRaises(SummarizerError):
+                    validate_speaker_name(bad)
+                parsed_bad = parse_srt(f"1\n00:00:00,000 --> 00:00:01,000\n{bad}: Content.\n")
+                self.assertIsNone(parsed_bad[0].speaker)
+            for good in ("Speaker1", "Speaker 1", "Dr. Lee"):
+                self.assertEqual(validate_speaker_name(good), good)
+                parsed_good = parse_srt(f"1\n00:00:00,000 --> 00:00:01,000\n{good}: Content.\n")
+                self.assertEqual(parsed_good[0].speaker, good)
+
+            # 3. optimize_images refuses overwriting another input image.
+            d_in = tmp / "i"; d_in.mkdir()
+            d_out = tmp / "o"; d_out.mkdir()
+            img1 = make_image(d_in / "a.png", color="green", size="16x16")
+            img2 = make_image(d_out / "a.png", color="red", size="16x16")
+            orig2 = img2.read_bytes()
+            with self.assertRaises(SummarizerError):
+                optimize_images([img1, img2], d_out)
+            self.assertEqual(img2.read_bytes(), orig2)

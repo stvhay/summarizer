@@ -300,6 +300,9 @@ def optimize_images(
         dest = contained_path(out_dir, dest_name)
         used_lower.add(dest_name.lower())
         plan.append((src_path, dest))
+    input_paths = {p for p, _ in plan}
+    for src_path, dest in plan:
+        require(dest not in input_paths or dest == src_path, f"Output path would overwrite another input image: {dest}")
     out_dir.mkdir(parents=True, exist_ok=True)
     has_magick = bool(shutil.which("magick"))
     outputs: list[Path] = []

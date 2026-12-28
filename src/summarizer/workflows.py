@@ -53,7 +53,7 @@ from .docs import (
 )
 from .frontmatter import dump_frontmatter, extract_title, parse_markdown
 from .manifest import MANIFEST_FILE, Item
-from .media import acquire_media, canonical_source_digest, embed_chapters, ffprobe_info, run_ytdlp, source_matches_identity
+from .media import acquire_media, canonical_source_digest, embed_chapters, ffprobe_info, normalize_episode_guid, run_ytdlp, source_matches_identity
 from .subtitles import detect_diarization, format_transcript, parse_srt, render_srt, slice_cues
 from .visuals import build_montage, crop_region, extract_burst, extract_overview, extract_scenes, optimize_images
 
@@ -717,12 +717,7 @@ def add_source(
         feed_info, feed_ep = _resolve_podcast_source(source, episode)
         if feed_ep is not None:
             feed_digest = source_digest
-            raw_guid = str(feed_ep.get("guid") or "")
-            audio_url = feed_ep["audio_url"]
-            if raw_guid and raw_guid != audio_url and not is_http_url(raw_guid):
-                episode_guid = raw_guid
-            else:
-                episode_guid = "sha256:" + sha256_text(raw_guid or audio_url, 32)
+            episode_guid = normalize_episode_guid(feed_ep)
     if not remote and feed_ep is None:
         local_p = safe_path(source)
         require(local_p.is_file(), f"Source file not found: {local_p}")

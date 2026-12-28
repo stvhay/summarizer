@@ -23,12 +23,20 @@ _NON_SPEAKER_WORDS = {
 }
 
 
+def _is_reserved_speaker(candidate: str) -> bool:
+    low = candidate.lower()
+    if low in _NON_SPEAKER_WORDS:
+        return True
+    m = re.fullmatch(r"([a-z]+)[ \t]*\d+", low)
+    return bool(m and m.group(1) in _NON_SPEAKER_WORDS)
+
+
 def validate_speaker_name(name: str) -> str:
     """Validate that a speaker name is single-line, colon-free, and round-trips through SRT parsing."""
     cleaned = name.strip()
     require(bool(cleaned), "Speaker name cannot be empty")
     require(":" not in cleaned and "\n" not in cleaned and "\r" not in cleaned, f"Invalid speaker name '{name}': must be single-line without ':'")
-    require(cleaned.lower() not in _NON_SPEAKER_WORDS, f"Reserved label cannot be used as speaker name: '{name}'")
+    require(not _is_reserved_speaker(cleaned), f"Reserved label cannot be used as speaker name: '{name}'")
     require(bool(_SPEAKER_LABEL_RE.fullmatch(cleaned)), f"Invalid speaker name '{name}'; start with a capital letter and use letters, digits, spaces, ., ', or -")
     return cleaned
 
@@ -55,10 +63,7 @@ def _split_speaker_prefix(text: str) -> tuple[str | None, str]:
     match = _SPEAKER_PREFIX_RE.match(stripped)
     if match:
         candidate = match.group(1).strip()
-        parts = candidate.split()
-        if candidate.lower() in _NON_SPEAKER_WORDS or (
-            len(parts) == 2 and parts[0].lower() in _NON_SPEAKER_WORDS and parts[1].isdigit()
-        ):
+        if _is_reserved_speaker(candidate):
             return None, stripped
         if _SPEAKER_LABEL_RE.fullmatch(candidate):
             return candidate, match.group(2).strip()
