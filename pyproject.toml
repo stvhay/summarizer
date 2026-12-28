@@ -7,12 +7,12 @@ name = "summarizer"
 version = "1.0.0"
 description = "Unified archival media, document, recipe, and textbook preparation CLI with Obsidian and GitHub Gist publishing"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.11.4"
 license = { text = "MIT" }
 dependencies = []
 
 [project.optional-dependencies]
-diarize = ["sherpa-onnx>=1.10"]
+diarize = ["sherpa-onnx>=1.10,<2"]
 
 [project.scripts]
 summarizer = "summarizer.cli:main"

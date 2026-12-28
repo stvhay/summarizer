@@ -21,7 +21,7 @@ One unified **item model** (`manifest.json` with strictly relative paths + dispo
 
 ### 2. Install the CLI
 
-Requires Python **3.11+**:
+Requires Python **3.11.4+**:
 
 ```bash
 uv tool install --editable .
@@ -82,7 +82,7 @@ summarizer visuals burst local/summaries/four-to-six-word-slug --at 120 245.5
 summarizer visuals optimize local/summaries/four-to-six-word-slug/.work/scenes/scene-0001.jpg --out local/summaries/four-to-six-word-slug/images --names slide-01-overview.jpg
 ```
 
-Online `yt-dlp` calls run through an isolated `uv` nightly launcher with Node.js enabled and a 24-hour refresh TTL (`SUMMARIZER_YTDLP_TTL_HOURS=0` forces refresh). Archives retain one verified `.mkv`/`.mka` with embedded SRT subtitles (never keeping duplicate `.pre-subs.mkv` backups).
+Online `yt-dlp` calls run through an isolated `uv` nightly launcher with Node.js enabled and a 24-hour refresh TTL (`SUMMARIZER_YTDLP_TTL_HOURS=0` forces refresh). Direct HTTP(S) fetches block loopback and private IP addresses by default; set `SUMMARIZER_ALLOW_PRIVATE_NET=1` only when intentionally ingesting from a local network server. Archives retain one verified `.mkv`/`.mka` with embedded SRT subtitles (never keeping duplicate `.pre-subs.mkv` backups).
 
 ### Podcasts & diarization
 
@@ -130,7 +130,7 @@ summarizer visuals crop local/summaries/linear-algebra-ch1 --page 12 --box 120,2
 summarizer ingest /abs/path/book.epub --kind textbook --slug neuro-ch2 --chapter "Information"
 ```
 
-*(Large PDFs/EPUBs are referenced by path + SHA-256 instead of duplicated into every chapter directory; pass `--copy-source` to archive a copy inside `sources/`.)*
+*(Large PDFs/EPUBs are referenced by path + SHA-256 instead of duplicated into every chapter directory; pass `--copy-source` to archive a copy inside `sources/`. Rename finished `recipe.draft.md` / `chapter.draft.md` drafts to `<slug>.md` when ready to publish; `.draft.md` files are skipped by `check` and `publish`.)*
 
 ## Verification, Cleanup & Publishing
 

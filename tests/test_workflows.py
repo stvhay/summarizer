@@ -34,7 +34,7 @@ class WorkflowsTest(unittest.TestCase):
                     f'<podcast:chapters url="{srv.url}/chapters.json" type="application/json+chapters"/>'
                     "</item></channel></rss>"
                 )
-                env = {"SUMMARIZER_CONFIG": str(tmp / "cfg.toml")}
+                env = {"SUMMARIZER_CONFIG": str(tmp / "cfg.toml"), "SUMMARIZER_ALLOW_PRIVATE_NET": "1"}
                 ins = run_cli("inspect", f"{srv.url}/rss.xml", env=env)
                 self.assertEqual(ins["total_episodes"], 1)
                 self.assertTrue(ins["episodes"][0]["has_transcript"])
@@ -72,8 +72,11 @@ class WorkflowsTest(unittest.TestCase):
             self.assertEqual(len(tr["transcribed"]), 2)
             sc = run_cli("visuals", "scenes", cdir, "--talk", "1", "--threshold", "0.2", env=env)
             self.assertGreaterEqual(len(sc["frames"]), 1)
+            self.assertIn(".work/talks/", sc["frames"][0]["path"])
             idx = run_cli("talks", "index", cdir, env=env)
             self.assertTrue(Path(idx["index"]).is_file())
+            run_cli("clean", cdir, "--apply", env=env)
+            self.assertFalse((cdir / ".work").exists())
 
             # Write dummy talk notes and publish to Obsidian.
             for talk in st["talks"]:
@@ -88,7 +91,7 @@ class WorkflowsTest(unittest.TestCase):
             tmp = Path(raw).resolve()
             ws = tmp / "local"
             vault = tmp / "vault"
-            env = {"SUMMARIZER_CONFIG": str(tmp / "cfg.toml")}
+            env = {"SUMMARIZER_CONFIG": str(tmp / "cfg.toml"), "SUMMARIZER_ALLOW_PRIVATE_NET": "1"}
             site = tmp / "web"
             site.mkdir()
             (site / "report.html").write_text("<html><head><title>Web Report</title></head><body><p>Report body text.</p></body></html>")

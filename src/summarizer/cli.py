@@ -6,6 +6,7 @@ import argparse
 import json
 from pathlib import Path
 import sys
+import xml.etree.ElementTree as ET
 
 from .asr import fetch_diarize_models, models_status
 from .check import check_item, check_vault
@@ -76,6 +77,7 @@ def build_parser() -> argparse.ArgumentParser:
     add.add_argument("--subtitles")
     add.add_argument("--language")
     add.add_argument("--chapter")
+    add.add_argument("--episode", default="0", help="Podcast episode index (0=latest) or title match")
     add.add_argument("--copy-source", action="store_true")
 
     # 3. inspect
@@ -115,6 +117,7 @@ def build_parser() -> argparse.ArgumentParser:
     trn.add_argument("--model")
     trn.add_argument("--diarize", choices=["auto", "sherpa-onnx", "tinydiarize", "off"])
     trn.add_argument("--num-speakers", type=int)
+    trn.add_argument("--reuse-transcript", action="store_true", help="Reuse existing SRT instead of rerunning ASR")
 
     # 7. speakers
     spk = sub.add_parser("speakers", help="Relabel speaker IDs (e.g. SPEAKER_00=Alice)")
@@ -216,7 +219,7 @@ def main(argv: list[str] | None = None) -> int:
         res = _dispatch(args)
         print(json.dumps(res))
         return 0
-    except (OSError, ValueError, KeyError, TypeError, SummarizerError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, ET.ParseError, SummarizerError) as exc:
         print(json.dumps({"status": "blocked", "error": str(exc)}))
         return 1
 
@@ -239,7 +242,7 @@ def _dispatch(args: argparse.Namespace) -> dict:
         return add_source(
             Path(args.directory), load_config(language=args.language), args.source,
             kind=args.kind, source_id=args.source_id, label=args.label, subtitles=args.subtitles,
-            language=args.language, chapter=args.chapter, copy_source=args.copy_source,
+            language=args.language, chapter=args.chapter, episode=args.episode, copy_source=args.copy_source,
         )
     if cmd == "inspect":
         return inspect_source(args.source, load_config(), limit=args.limit)
@@ -255,7 +258,11 @@ def _dispatch(args: argparse.Namespace) -> dict:
             return build_conference_index(Path(args.directory))
     if cmd == "transcribe":
         cfg = load_config(whisper_model=args.model, language=args.language, diarize_backend=args.diarize)
-        return retranscribe_item(Path(args.directory), cfg, source_id=args.source_id, language=args.language, model=args.model, diarize=args.diarize, num_speakers=args.num_speakers)
+        return retranscribe_item(
+            Path(args.directory), cfg, source_id=args.source_id, language=args.language,
+            model=args.model, diarize=args.diarize, num_speakers=args.num_speakers,
+            reuse_transcript=args.reuse_transcript,
+        )
     if cmd == "speakers":
         mapping: dict[str, str] = {}
         for item in args.mappings:

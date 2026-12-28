@@ -111,8 +111,15 @@ class CoreMediaTest(unittest.TestCase):
             big = tmp / "big.bin"
             big.write_bytes(b"A" * 65536)
             with LocalServer(tmp) as srv:
-                head, _ctype = sniff_url(f"{srv.url}/big.bin", max_bytes=1024)
-                self.assertEqual(len(head), 1024)
+                # Default-deny SSRF guard blocks loopback without explicit opt-in.
+                with self.assertRaises(SummarizerError):
+                    sniff_url(f"{srv.url}/big.bin", max_bytes=1024)
+                os.environ["SUMMARIZER_ALLOW_PRIVATE_NET"] = "1"
+                try:
+                    head, _ctype = sniff_url(f"{srv.url}/big.bin", max_bytes=1024)
+                    self.assertEqual(len(head), 1024)
+                finally:
+                    os.environ.pop("SUMMARIZER_ALLOW_PRIVATE_NET", None)
 
     def test_video_ingest_portability_visuals_clean_and_readonly_check(self) -> None:
         with tempfile.TemporaryDirectory() as raw:

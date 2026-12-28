@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 from urllib.parse import unquote
 
-from .core import parse_timestamp, safe_path
+from .core import parse_timestamp, require, safe_path
 from .frontmatter import MD_LINK_RE, extract_title, parse_markdown
 from .manifest import MANIFEST_FILE, Item
 from .media import packet_hash, verify_archive
@@ -135,11 +135,14 @@ def check_markdown(md_path: Path, *, vault_index: VaultIndex | None = None) -> d
 def check_item(directory: Path, *, deep: bool = False) -> dict:
     """Strictly read-only check of an item (or legacy directory) without creating `.work/`."""
     d = safe_path(directory)
+    require(d.is_dir(), f"Item directory not found: {d}")
     errors: list[str] = []
     warnings: list[str] = []
 
     if (d / MANIFEST_FILE).is_file():
         with Item.open(d, readonly=True, verify_hashes=True) as item:
+            if not item.data.get("ready"):
+                errors.append(f"Item preparation is incomplete (ready=false): {d}")
             warnings.extend(item.data.get("warnings", []))
             for src in item.data.get("sources", []):
                 if not src.get("archive"):
@@ -154,8 +157,12 @@ def check_item(directory: Path, *, deep: bool = False) -> dict:
                     if actual != expected:
                         errors.append(f"Embedded subtitles differ from {src['subtitles']} in {archive.name}")
                 if deep:
+                    recorded_hashes = src.get("packet_hashes") or {}
                     for stream in info.get("streams", []):
-                        packet_hash(archive, int(stream["index"]), timing=True)
+                        idx_str = str(stream["index"])
+                        digest = packet_hash(archive, int(stream["index"]), timing=True)
+                        if idx_str in recorded_hashes and recorded_hashes[idx_str] != digest:
+                            errors.append(f"Packet hash mismatch for stream {idx_str} in {archive.name}")
     else:
         for mkv in sorted(d.glob("*.mkv")):
             info = verify_archive(mkv)
@@ -171,9 +178,9 @@ def check_item(directory: Path, *, deep: bool = False) -> dict:
     md_count = 0
     for md in sorted(d.rglob("*.md")):
         rel_parts = md.relative_to(d).parts
-        if any(p in (".work", "images", "pages", "candidates", "frames", "_tiles", "sources") for p in rel_parts):
+        if any(p in (".work", "images", "pages", "candidates", "frames", "_tiles", "sources") or p.startswith(".") for p in rel_parts):
             continue
-        if md.name.endswith(".review.md") or md.name == "smoke-test.md":
+        if md.name.endswith((".review.md", ".draft.md")) or md.name == "smoke-test.md":
             continue
         md_count += 1
         rep = check_markdown(md)
@@ -192,6 +199,7 @@ def check_item(directory: Path, *, deep: bool = False) -> dict:
 def check_vault(vault_dir: Path) -> dict:
     """Lint every Markdown note and Obsidian embed/link across a vault in O(N) time."""
     vault = safe_path(vault_dir)
+    require(vault.is_dir(), f"Vault directory not found: {vault}")
     index = VaultIndex.build(vault)
     notes = sorted(p for p in vault.rglob("*.md") if ".obsidian" not in p.parts and not p.name.startswith("."))
     errors: list[str] = []

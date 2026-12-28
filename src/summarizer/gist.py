@@ -1,16 +1,33 @@
-"""Optional GitHub Gist publishing: frontmatter adaptation, flat images, and raw URL rewriting."""
+"""Optional GitHub Gist publishing: strict containment, image-only uploads, and secret-URL blocking."""
 
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+from urllib.parse import unquote
 
-from .core import ASSET_EXTS, atomic_write_text, format_date, format_duration, require, run_cmd, safe_path
-from .frontmatter import MD_LINK_RE, extract_title, parse_markdown
+from .core import (
+    atomic_write_text,
+    contained_path,
+    format_date,
+    format_duration,
+    is_http_url,
+    is_secret_url,
+    require,
+    run_cmd,
+    safe_path,
+    sanitize_public_url,
+)
+from .frontmatter import CODE_SPAN_SPLIT_RE, MD_LINK_RE, extract_title, parse_markdown
 from .manifest import MANIFEST_FILE
+
+GIST_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".svg"}
+_EXCLUDED_DIRS = {".work", "sources", "pages", "candidates", "frames", "_tiles"}
+_EXCLUDED_NAMES = {MANIFEST_FILE, "smoke-test.md"}
 
 GIST_DESCRIPTIONS = {
     "video": "Video Summary",
@@ -23,21 +40,37 @@ GIST_DESCRIPTIONS = {
 }
 
 
+def _validate_note_path(source_dir: Path, md_path: Path) -> Path:
+    rel = safe_path(md_path)
+    require(rel.is_relative_to(source_dir), f"Markdown file must reside inside summary directory: {md_path}")
+    contained = contained_path(source_dir, rel.relative_to(source_dir))
+    parts = contained.relative_to(source_dir).parts
+    require(not any(p in _EXCLUDED_DIRS or p.startswith(".") for p in parts[:-1]), f"Refused internal file for Gist publish: {md_path}")
+    require(contained.suffix.lower() == ".md", f"Only Markdown notes can be published to Gist: {contained.name}")
+    require(
+        contained.name not in _EXCLUDED_NAMES
+        and not contained.name.endswith((".meta.json", ".review.md", ".draft.md")),
+        f"Refused non-publishable file for Gist: {contained.name}",
+    )
+    require(contained.is_file(), f"Markdown file not found: {contained}")
+    return contained
+
+
 def _select_markdown(source_dir: Path, md_file: Path | None) -> Path:
     if md_file is not None:
-        p = safe_path(md_file)
-        require(p.is_file(), f"Markdown file not found: {p}")
-        return p
+        raw = Path(md_file)
+        candidate = raw if raw.is_absolute() else (source_dir / raw)
+        return _validate_note_path(source_dir, candidate)
     candidates = [
         p for p in sorted(source_dir.glob("*.md"))
-        if p.name != "smoke-test.md" and not p.name.endswith((".review.md", ".draft.md"))
+        if p.name not in _EXCLUDED_NAMES and not p.name.endswith((".review.md", ".draft.md"))
     ]
     require(candidates, f"No publishable Markdown file found in {source_dir}")
     for preferred in ("synthesis.md", "source-synthesis.md", "README.md"):
         for c in candidates:
             if c.name == preferred:
-                return c
-    return candidates[0]
+                return _validate_note_path(source_dir, c)
+    return _validate_note_path(source_dir, candidates[0])
 
 
 def _load_public_meta(source_dir: Path) -> dict:
@@ -60,14 +93,16 @@ def _load_public_meta(source_dir: Path) -> dict:
 
 
 def adapt_for_gist(md_path: Path, source_dir: Path) -> tuple[str, list[Path], str]:
-    """Convert YAML/legacy note to Gist Markdown, returning (rendered, images, description)."""
-    raw_text = md_path.read_text(encoding="utf-8-sig")
+    """Validate and convert YAML/legacy note to Gist Markdown with flat images and sanitized URLs."""
+    src_dir = safe_path(source_dir)
+    note_path = _validate_note_path(src_dir, md_path)
+    raw_text = note_path.read_text(encoding="utf-8-sig")
     props, body = parse_markdown(raw_text)
-    meta = _load_public_meta(source_dir)
-    title = extract_title(props, body, source_dir.name)
+    meta = _load_public_meta(src_dir)
+    title = extract_title(props, body, src_dir.name)
     desc = GIST_DESCRIPTIONS.get(str(props.get("type") or "video").lower(), "Video Summary")
 
-    source_url = props.get("source") or meta.get("webpage_url") or meta.get("source_url")
+    source_url = sanitize_public_url(props.get("source") or meta.get("webpage_url") or meta.get("source_url"))
     source_title = props.get("source_title") or meta.get("title") or source_url
     speakers = props.get("speakers")
     author_name = (
@@ -77,7 +112,7 @@ def adapt_for_gist(md_path: Path, source_dir: Path) -> tuple[str, list[Path], st
         or meta.get("uploader")
     )
     channel = props.get("channel") or props.get("show") or meta.get("channel") or meta.get("uploader")
-    author_url = meta.get("uploader_url") or meta.get("channel_url")
+    author_url = sanitize_public_url(meta.get("uploader_url") or meta.get("channel_url"))
     date_val = format_date(props.get("date") or meta.get("upload_date"))
     duration_val = format_duration(props.get("duration") or meta.get("duration"))
 
@@ -109,35 +144,60 @@ def adapt_for_gist(md_path: Path, source_dir: Path) -> tuple[str, list[Path], st
             header_lines.extend([*meta_block, "", "---", ""])
     rendered = "\n".join(header_lines) + body_clean
 
+    # Validate every non-code-span link strictly against containment, image-only policy, and signed URLs.
     images: list[Path] = []
     seen_names: set[str] = set()
-    for _bang, _label, raw_target in MD_LINK_RE.findall(rendered):
-        target = raw_target.strip().split()[0]
-        if target.startswith(("http://", "https://", "#")):
+    note_rel_dir = note_path.parent.relative_to(src_dir)
+    for idx, chunk in enumerate(CODE_SPAN_SPLIT_RE.split(rendered)):
+        if idx % 2 == 1:
             continue
-        p = (md_path.parent / target).resolve()
-        if p.is_file() and p.suffix.lower() in ASSET_EXTS:
-            require(p.name not in seen_names or p in images, f"Duplicate image filename for flat Gist root: {p.name}")
-            if p not in images:
-                images.append(p)
-                seen_names.add(p.name)
+        for bang, _label, raw_target in MD_LINK_RE.findall(chunk):
+            target = raw_target.strip().split()[0]
+            if target.startswith("#") or target.startswith("mailto:"):
+                continue
+            if is_http_url(target):
+                require(not is_secret_url(target), f"Refusing to publish signed or credentialed URL to Gist: {target}")
+                continue
+            unquoted = unquote(target.partition("#")[0])
+            raw_rel = Path(unquoted)
+            require(not raw_rel.is_absolute(), f"Refused absolute local path in Gist publish: {unquoted}")
+            resolved = contained_path(src_dir, os.path.normpath((note_rel_dir / raw_rel).as_posix()))
+            if not resolved.exists():
+                if bang == "!":
+                    raise ValueError(f"Missing referenced image for Gist: {unquoted}")
+                continue
+            require(resolved.is_file(), f"Non-file target refused for Gist: {unquoted}")
+            require(
+                resolved.suffix.lower() in GIST_IMAGE_EXTS,
+                f"Refusing to upload non-image file to Gist: {resolved.name}",
+            )
+            require(resolved.name not in seen_names or resolved in images, f"Duplicate image filename for flat Gist root: {resolved.name}")
+            if resolved not in images:
+                images.append(resolved)
+                seen_names.add(resolved.name)
     return rendered, images, desc
 
 
-def _rewrite_images(markdown: str, md_dir: Path, user: str, gist_id: str, images: list[Path]) -> str:
-    by_path = {p.resolve(): p.name for p in images}
+def _rewrite_images(markdown: str, note_dir: Path, src_dir: Path, user: str, gist_id: str, images: list[Path]) -> str:
+    by_path = {p: p.name for p in images}
+    note_rel_dir = note_dir.relative_to(src_dir)
 
     def repl(match) -> str:
         bang, label, raw_target = match.group(1), match.group(2), match.group(3)
         target = raw_target.strip().split()[0]
-        if target.startswith(("http://", "https://", "#")):
+        if target.startswith(("http://", "https://", "#", "mailto:")):
             return match.group(0)
-        name = by_path.get((md_dir / target).resolve())
+        unquoted = unquote(target.partition("#")[0])
+        resolved = contained_path(src_dir, os.path.normpath((note_rel_dir / unquoted).as_posix()))
+        name = by_path.get(resolved)
         if not name:
             return match.group(0)
         return f"{bang}[{label}](https://gist.githubusercontent.com/{user}/{gist_id}/raw/{name})"
 
-    return MD_LINK_RE.sub(repl, markdown)
+    out = []
+    for idx, chunk in enumerate(CODE_SPAN_SPLIT_RE.split(markdown)):
+        out.append(chunk if idx % 2 == 1 else MD_LINK_RE.sub(repl, chunk))
+    return "".join(out)
 
 
 def publish_gist(
@@ -149,7 +209,7 @@ def publish_gist(
     description: str | None = None,
     dry_run: bool = False,
 ) -> dict:
-    """Publish only the adapted Markdown note and referenced images to GitHub Gist."""
+    """Publish only the validated Markdown summary and referenced images to GitHub Gist."""
     src_dir = safe_path(source_dir)
     require(src_dir.is_dir(), f"Summary directory not found: {src_dir}")
     md_path = _select_markdown(src_dir, md_file)
@@ -191,7 +251,10 @@ def publish_gist(
         if images or update_gist_id:
             clone_dir = tmp_dir / "repo"
             run_cmd(["gh", "gist", "clone", gist_id, str(clone_dir)])
-            atomic_write_text(clone_dir / slug_filename, _rewrite_images(adapted, md_path.parent, user, gist_id, images))
+            atomic_write_text(
+                clone_dir / slug_filename,
+                _rewrite_images(adapted, md_path.parent, src_dir, user, gist_id, images),
+            )
             for img in images:
                 shutil.copy2(img, clone_dir / img.name)
             run_cmd(["git", "-C", str(clone_dir), "add", "-A"])

@@ -271,11 +271,50 @@ class _MicrodataRecipeParser(HTMLParser):
             self.prop_stack[-1][2].append(data)
 
 
+class _JsonLdScriptParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self._in_jsonld = False
+        self._buf: list[str] = []
+        self.blocks: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() == "script":
+            amap = {k.lower(): (v or "") for k, v in attrs}
+            if "application/ld+json" in amap.get("type", "").lower():
+                self._in_jsonld = True
+                self._buf = []
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "script" and self._in_jsonld:
+            self.blocks.append("".join(self._buf).strip())
+            self._in_jsonld = False
+            self._buf = []
+
+    def handle_data(self, data: str) -> None:
+        if self._in_jsonld:
+            self._buf.append(data)
+
+
+class _ImgSrcParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.srcs: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() == "img":
+            for k, v in attrs:
+                if k.lower() == "src" and v:
+                    self.srcs.append(v)
+                    break
+
+
 def extract_recipe_html(html_str: str, url: str = "") -> dict:
-    """Extract recipe data via JSON-LD, Microdata, or readable HTML fallback."""
-    script_re = re.compile(r'<script\b[^>]*type=["\']application/ld\+json["\'][^>]*>(.*?)</script>', re.IGNORECASE | re.DOTALL)
-    for match in script_re.finditer(html_str):
-        raw_json = match.group(1).strip()
+    """Extract recipe data via JSON-LD, Microdata, or readable HTML fallback (linear-time parsers)."""
+    jp = _JsonLdScriptParser()
+    jp.feed(html_str)
+    jp.close()
+    for raw_json in jp.blocks:
         if not raw_json:
             continue
         try:
@@ -284,7 +323,12 @@ def extract_recipe_html(html_str: str, url: str = "") -> dict:
             continue
         rec = _find_recipe_jsonld(parsed)
         if rec:
-            ingredients = [_clean_text(i) for i in (rec.get("recipeIngredient") or rec.get("ingredients") or []) if _clean_text(i)]
+            raw_ing = rec.get("recipeIngredient") or rec.get("ingredients") or []
+            if isinstance(raw_ing, str):
+                raw_ing = [raw_ing]
+            elif not isinstance(raw_ing, list):
+                raw_ing = []
+            ingredients = [_clean_text(i) for i in raw_ing if _clean_text(i)]
             img_url = _extract_image_url(rec.get("image"))
             if img_url and url:
                 img_url = urljoin(url, img_url)
@@ -583,11 +627,14 @@ def pdf_detect_toc(pdf_path: Path, *, scan_pages: int = 25) -> list[dict]:
 
     if not chapters:
         toc_text = pdf_extract_text(p, start_page=1, end_page=min(total, 15))
+        seen_nums: set[int] = set()
         for line in toc_text.splitlines():
-            match = re.match(r"^\s*(?:Chapter\s+)?(\d+)[:.\s]+(.+?)\s*[.\s·]{2,}\s*(\d+)\s*$", line, re.IGNORECASE)
+            # Reject dotted subsections like `1.1 Background ... 2` so only top-level chapters match.
+            match = re.match(r"^\s*(?:Chapter\s+)?(\d+)(?!\.\d)[:.\s]+(.+?)\s*[.\s·]{2,}\s*(\d+)\s*$", line, re.IGNORECASE)
             if match:
                 num, title, pg = int(match.group(1)), match.group(2).strip(" .·"), int(match.group(3))
-                if 1 <= pg <= total and title:
+                if 1 <= pg <= total and title and num not in seen_nums:
+                    seen_nums.add(num)
                     chapters.append({"index": num, "title": title, "start_page": pg})
 
     if not chapters:
@@ -606,6 +653,47 @@ def pdf_detect_toc(pdf_path: Path, *, scan_pages: int = 25) -> list[dict]:
         next_start = chapters[idx + 1]["start_page"] if idx + 1 < len(chapters) else total + 1
         ch["end_page"] = max(ch["start_page"], next_start - 1)
     return chapters
+
+
+_EPUB_MEMBER_MAX_BYTES = 20 * 1024 * 1024
+_EPUB_TOTAL_MAX_BYTES = 100 * 1024 * 1024
+
+
+def _read_zip_member(zf: zipfile.ZipFile, name: str, *, budget: list[int], max_bytes: int = _EPUB_MEMBER_MAX_BYTES) -> bytes:
+    """Stream one zip member enforcing per-file and total decompression budgets."""
+    chunks: list[bytes] = []
+    size = 0
+    with zf.open(name, "r") as stream:
+        while True:
+            chunk = stream.read(65536)
+            if not chunk:
+                break
+            size += len(chunk)
+            budget[0] += len(chunk)
+            require(size <= max_bytes, f"EPUB entry '{name}' exceeded {max_bytes} byte limit")
+            require(budget[0] <= _EPUB_TOTAL_MAX_BYTES, f"EPUB exceeded {_EPUB_TOTAL_MAX_BYTES} byte extraction limit")
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _epub_split_href(href: str) -> tuple[str, str | None]:
+    path_part, sep, frag = href.partition("#")
+    return path_part, (unquote(frag) if sep and frag else None)
+
+
+def _slice_xhtml_fragment(html_str: str, start_frag: str | None, end_frag: str | None) -> str:
+    """Slice XHTML between anchor id/name markers when TOC entries share one spine file."""
+    start_pos = 0
+    end_pos = len(html_str)
+    if start_frag:
+        m = re.search(rf"""<[^>]*\b(?:id|name)=["']{re.escape(start_frag)}["'][^>]*>""", html_str, flags=re.IGNORECASE)
+        if m:
+            start_pos = m.start()
+    if end_frag:
+        m = re.search(rf"""<[^>]*\b(?:id|name)=["']{re.escape(end_frag)}["'][^>]*>""", html_str[start_pos:], flags=re.IGNORECASE)
+        if m and m.start() > 0:
+            end_pos = start_pos + m.start()
+    return html_str[start_pos:end_pos]
 
 
 def _epub_resolve(base_dir: str, href: str) -> str:
@@ -630,8 +718,9 @@ def read_epub(epub_path: Path) -> dict:
     """Parse EPUB metadata, spine, and TOC (EPUB3 nav, EPUB2 ncx, or spine fallback)."""
     p = safe_path(epub_path)
     require(p.is_file(), f"EPUB file not found: {p}")
+    budget = [0]
     with zipfile.ZipFile(p, "r") as zf:
-        container_xml = ET.fromstring(zf.read("META-INF/container.xml"))
+        container_xml = ET.fromstring(_read_zip_member(zf, "META-INF/container.xml", budget=budget))
         rootfile = next(
             (el.attrib["full-path"] for el in container_xml.iter() if _strip_ns(el.tag) == "rootfile" and el.attrib.get("full-path")),
             None,
@@ -639,7 +728,7 @@ def read_epub(epub_path: Path) -> dict:
         require(rootfile is not None, "Invalid EPUB: missing rootfile in container.xml")
         assert rootfile is not None
         opf_dir = posixpath.dirname(rootfile)
-        opf_root = ET.fromstring(zf.read(rootfile))
+        opf_root = ET.fromstring(_read_zip_member(zf, rootfile, budget=budget))
 
         title = p.stem
         creators: list[str] = []
@@ -672,7 +761,7 @@ def read_epub(epub_path: Path) -> dict:
         toc: list[dict] = []
         if nav_path and nav_path in zf.namelist():
             nav_dir = posixpath.dirname(nav_path)
-            nav_root = ET.fromstring(zf.read(nav_path))
+            nav_root = ET.fromstring(_read_zip_member(zf, nav_path, budget=budget))
             for nav_el in nav_root.iter():
                 if _strip_ns(nav_el.tag) == "nav":
                     nav_type = next((v for k, v in nav_el.attrib.items() if k.endswith("type") or k == "type"), "toc")
@@ -680,26 +769,28 @@ def read_epub(epub_path: Path) -> dict:
                         for a_el in nav_el.iter():
                             if _strip_ns(a_el.tag) == "a" and a_el.attrib.get("href"):
                                 label = "".join(a_el.itertext()).strip()
-                                href_res = _epub_resolve(nav_dir, a_el.attrib["href"])
+                                raw_href, frag = _epub_split_href(a_el.attrib["href"])
+                                href_res = _epub_resolve(nav_dir, raw_href)
                                 if label and href_res in spine:
-                                    toc.append({"index": len(toc) + 1, "title": label, "href": href_res, "spine_index": spine.index(href_res)})
+                                    toc.append({"index": len(toc) + 1, "title": label, "href": href_res, "fragment": frag, "spine_index": spine.index(href_res)})
                         if toc:
                             break
         elif ncx_path and ncx_path in zf.namelist():
             ncx_dir = posixpath.dirname(ncx_path)
-            ncx_root = ET.fromstring(zf.read(ncx_path))
+            ncx_root = ET.fromstring(_read_zip_member(zf, ncx_path, budget=budget))
             for np_el in ncx_root.iter():
                 if _strip_ns(np_el.tag) == "navPoint":
                     label_el = next((c for c in np_el.iter() if _strip_ns(c.tag) == "text"), None)
                     content_el = next((c for c in np_el.iter() if _strip_ns(c.tag) == "content"), None)
                     if label_el is not None and content_el is not None:
                         label = (label_el.text or "").strip()
-                        src = _epub_resolve(ncx_dir, content_el.attrib.get("src", ""))
+                        raw_src, frag = _epub_split_href(content_el.attrib.get("src", ""))
+                        src = _epub_resolve(ncx_dir, raw_src)
                         if label and src in spine:
-                            toc.append({"index": len(toc) + 1, "title": label, "href": src, "spine_index": spine.index(src)})
+                            toc.append({"index": len(toc) + 1, "title": label, "href": src, "fragment": frag, "spine_index": spine.index(src)})
 
         if not toc:
-            toc = [{"index": i, "title": Path(sp).stem, "href": sp, "spine_index": i - 1} for i, sp in enumerate(spine, 1)]
+            toc = [{"index": i, "title": Path(sp).stem, "href": sp, "fragment": None, "spine_index": i - 1} for i, sp in enumerate(spine, 1)]
 
     return {"title": title, "authors": creators, "isbn": isbn, "spine": spine, "toc": toc}
 
@@ -710,7 +801,7 @@ def extract_epub_chapter(
     chapter: str | int = 1,
     out_images_dir: Path | None = None,
 ) -> dict:
-    """Extract one EPUB chapter and its embedded images safely (zip-slip guarded)."""
+    """Extract one EPUB chapter respecting `#fragment` boundaries, size limits, and zip-slip guards."""
     info = read_epub(epub_path)
     toc = info["toc"]
     require(toc, "EPUB contains no readable chapters")
@@ -729,32 +820,49 @@ def extract_epub_chapter(
 
     entry = toc[selected_idx]
     start_sp = entry["spine_index"]
-    next_sp = next((later["spine_index"] for later in toc[selected_idx + 1 :] if later["spine_index"] > start_sp), len(info["spine"]))
-    spine_slice = info["spine"][start_sp:next_sp]
+    next_entry = toc[selected_idx + 1] if selected_idx + 1 < len(toc) else None
+    same_file_next = next_entry is not None and next_entry["spine_index"] == start_sp
+    if same_file_next:
+        end_sp = start_sp + 1
+    else:
+        end_sp = next((later["spine_index"] for later in toc[selected_idx + 1 :] if later["spine_index"] > start_sp), len(info["spine"]))
+    spine_slice = info["spine"][start_sp:end_sp]
 
     text_blocks: list[str] = []
     copied_images: list[Path] = []
+    seen_imgs: set[str] = set()
+    budget = [0]
     with zipfile.ZipFile(safe_path(epub_path), "r") as zf:
         names = set(zf.namelist())
-        for sp_href in spine_slice:
+        for sp_idx, sp_href in enumerate(spine_slice):
             if sp_href not in names:
                 continue
-            html_str = zf.read(sp_href).decode("utf-8", errors="replace")
+            html_str = _read_zip_member(zf, sp_href, budget=budget).decode("utf-8", errors="replace")
+            start_frag = entry.get("fragment") if sp_idx == 0 else None
+            end_frag = (next_entry.get("fragment") if (same_file_next and sp_idx == 0) else None)
+            if start_frag or end_frag:
+                html_str = _slice_xhtml_fragment(html_str, start_frag, end_frag)
             parsed = extract_html(html_str)
             if parsed["text"]:
                 text_blocks.append(parsed["text"])
             if out_images_dir is not None:
                 base_dir = posixpath.dirname(sp_href)
-                for src_attr in re.findall(r'<img\b[^>]*\bsrc=["\']([^"\']+)["\']', html_str, flags=re.IGNORECASE):
+                img_parser = _ImgSrcParser()
+                img_parser.feed(html_str)
+                img_parser.close()
+                for src_attr in img_parser.srcs:
                     if src_attr.strip().startswith(("http://", "https://", "data:")):
                         continue
                     img_zip_path = _epub_resolve(base_dir, src_attr)
+                    if img_zip_path in seen_imgs:
+                        continue
                     safe_name = _safe_archive_basename(img_zip_path)
                     if not safe_name or img_zip_path not in names:
                         continue
+                    seen_imgs.add(img_zip_path)
                     out_images_dir.mkdir(parents=True, exist_ok=True)
                     dest = contained_path(out_images_dir, safe_name)
-                    dest.write_bytes(zf.read(img_zip_path))
+                    dest.write_bytes(_read_zip_member(zf, img_zip_path, budget=budget))
                     copied_images.append(dest)
 
     return {

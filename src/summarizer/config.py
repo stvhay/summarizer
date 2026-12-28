@@ -135,12 +135,14 @@ def load_config(
 def _format_toml_value(value: object) -> str:
     if isinstance(value, int) and not isinstance(value, bool):
         return str(value)
-    escaped = str(value).replace("\\", "\\\\").replace('"', '\\"')
+    text = str(value)
+    require(not any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text), f"Control characters not allowed in config value: {text!r}")
+    escaped = text.replace("\\", "\\\\").replace('"', '\\"')
     return f'"{escaped}"'
 
 
 def set_config_value(key: str, value: str, config_path: Path | None = None) -> Config:
-    """Persist one validated setting into config.toml and return the updated Config."""
+    """Persist one validated setting into config.toml and verify TOML parses cleanly."""
     require(key in ALLOWED_KEYS, f"Unknown config key '{key}'; expected one of {', '.join(sorted(ALLOWED_KEYS))}")
     cfg_path = config_path or default_config_path()
     data = _read_toml(cfg_path)
@@ -152,8 +154,11 @@ def set_config_value(key: str, value: str, config_path: Path | None = None) -> C
     else:
         if key == "diarize_backend":
             require(value in VALID_DIARIZE_BACKENDS, f"Invalid diarize_backend: {value}")
+        require(not any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value), f"Control characters not allowed in '{key}'")
         parsed = str(value)
     data[key] = parsed
     lines = [f"{k} = {_format_toml_value(v)}" for k, v in sorted(data.items()) if k in ALLOWED_KEYS]
-    atomic_write_text(cfg_path, "\n".join(lines) + "\n")
+    rendered = "\n".join(lines) + "\n"
+    tomllib.loads(rendered)
+    atomic_write_text(cfg_path, rendered)
     return load_config(config_path=cfg_path)

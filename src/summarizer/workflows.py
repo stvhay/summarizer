@@ -20,7 +20,6 @@ from .core import (
     atomic_write_json,
     atomic_write_text,
     download_url,
-    fetch_text,
     fetch_url,
     format_date,
     format_hms,
@@ -29,6 +28,7 @@ from .core import (
     parse_timestamp,
     require,
     safe_path,
+    sanitize_public_url,
     sha256_file,
     slugify,
     sniff_url,
@@ -64,6 +64,46 @@ def _is_feed_url_or_path(source: str) -> bool:
     return p.is_file() and p.suffix.lower() in (".xml", ".rss", ".atom")
 
 
+def _resolve_podcast_source(source: str, episode: str) -> tuple[dict | None, dict | None]:
+    """Resolve RSS/Atom feed URL or local XML into `(feed_info, feed_episode)` when applicable."""
+    if _is_feed_url_or_path(source):
+        raw = fetch_url(source)[0] if is_http_url(source) else safe_path(source).read_bytes()
+        feed_info = parse_feed(raw, source_url=source)
+        feed_ep = pick_episode(feed_info["episodes"], episode)
+        require(feed_ep["audio_url"], f"Episode '{feed_ep['title']}' lacks an audio enclosure URL")
+        return feed_info, feed_ep
+    if is_http_url(source) and not urlparse(source).path.lower().endswith(tuple(AUDIO_EXTS)) and not host_matches(source):
+        head, ctype = sniff_url(source)
+        if "xml" in ctype.lower() or "rss" in ctype.lower() or looks_like_feed(head):
+            raw = fetch_url(source)[0]
+            feed_info = parse_feed(raw, source_url=source)
+            feed_ep = pick_episode(feed_info["episodes"], episode)
+            require(feed_ep["audio_url"], f"Episode '{feed_ep['title']}' lacks an audio enclosure URL")
+            return feed_info, feed_ep
+    return None, None
+
+
+def _materialize_document(source: str, item: Item, *, default_name: str, copy_source: bool) -> tuple[Path, bool, str]:
+    """Return `(local_path, copied_into_item, sha256)` for local or remote PDF/EPUB sources."""
+    if is_http_url(source):
+        name = Path(urlparse(source).path).name or default_name
+        dest = (item.directory / "sources" / name) if copy_source else (item.ensure_work_dir() / name)
+        download_url(source, dest)
+        if copy_source:
+            item.record(dest)
+        return dest, copy_source, sha256_file(dest)
+    local = safe_path(source)
+    require(local.is_file(), f"Document file not found: {local}")
+    digest = sha256_file(local)
+    if copy_source:
+        dest = item.directory / "sources" / local.name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(local, dest)
+        item.record(dest)
+        return dest, True, digest
+    return local, False, digest
+
+
 def detect_kind(sources: list[str], *, explicit: str = "auto") -> str:
     """Infer item kind for `ingest` using bounded sniffing for ambiguous HTTP URLs."""
     if explicit != "auto":
@@ -76,7 +116,7 @@ def detect_kind(sources: list[str], *, explicit: str = "auto") -> str:
             return "video"
         if _is_feed_url_or_path(first) or path.endswith(tuple(AUDIO_EXTS)):
             return "podcast"
-        if path.endswith(".pdf"):
+        if path.endswith((".pdf", ".epub")):
             return "textbook"
         head, ctype = sniff_url(first)
         ctype_l = ctype.lower()
@@ -103,15 +143,14 @@ def detect_kind(sources: list[str], *, explicit: str = "auto") -> str:
 
 def inspect_source(source: str, config: Config, *, limit: int = 15) -> dict:
     """Read-only inspection of RSS/Atom feeds, PDFs, EPUBs, or media files/URLs."""
-    if _is_feed_url_or_path(source):
-        raw = fetch_url(source)[0] if is_http_url(source) else safe_path(source).read_bytes()
-        feed = parse_feed(raw, source_url=source)
+    feed_info, _ = _resolve_podcast_source(source, "0") if (_is_feed_url_or_path(source) or is_http_url(source) and not host_matches(source) and not urlparse(source).path.lower().endswith(tuple(AUDIO_EXTS | VIDEO_EXTS))) else (None, None)
+    if feed_info is not None:
         return {
             "status": "ok",
             "kind": "podcast",
-            "show": feed["show"],
-            "author": feed["author"],
-            "total_episodes": len(feed["episodes"]),
+            "show": feed_info["show"],
+            "author": feed_info["author"],
+            "total_episodes": len(feed_info["episodes"]),
             "episodes": [
                 {
                     "index": ep["index"],
@@ -122,24 +161,12 @@ def inspect_source(source: str, config: Config, *, limit: int = 15) -> dict:
                     "has_chapters": bool(ep["chapters_url"]),
                     "audio_url": ep["audio_url"],
                 }
-                for ep in feed["episodes"][:limit]
+                for ep in feed_info["episodes"][:limit]
             ],
         }
 
     if is_http_url(source):
-        head, ctype = sniff_url(source) if not host_matches(source) else (b"", "")
-        if "xml" in ctype.lower() or "rss" in ctype.lower() or looks_like_feed(head):
-            raw = fetch_url(source)[0]
-            feed = parse_feed(raw, source_url=source)
-            return {
-                "status": "ok",
-                "kind": "podcast",
-                "show": feed["show"],
-                "author": feed["author"],
-                "total_episodes": len(feed["episodes"]),
-                "episodes": feed["episodes"][:limit],
-            }
-        meta = json.loads(run_ytdlp(config, ["--ignore-config", "--no-playlist", "--dump-json", "--no-download", "--", source]))
+        meta = json.loads(run_ytdlp(config, ["--ignore-config", "--no-playlist", "--dump-json", "--no-download", "--", source], log=None))
         return {
             "status": "ok",
             "kind": "video",
@@ -148,7 +175,7 @@ def inspect_source(source: str, config: Config, *, limit: int = 15) -> dict:
             "uploader": meta.get("uploader"),
             "duration": meta.get("duration"),
             "date": format_date(meta.get("upload_date")),
-            "webpage_url": meta.get("webpage_url") or source,
+            "webpage_url": sanitize_public_url(meta.get("webpage_url") or source),
         }
 
     p = safe_path(source)
@@ -170,7 +197,7 @@ def _render_recipe_draft(meta: dict, data: dict, hero_rel: str | None = None) ->
         "title": meta["title"],
         "type": "recipe",
         "source_type": meta["source_type"],
-        "source": meta.get("source"),
+        "source": sanitize_public_url(meta.get("source")),
         "author": meta.get("author"),
         "book": meta.get("book"),
         "isbn": meta.get("isbn"),
@@ -222,7 +249,12 @@ def _detect_recipe_mode(sources: list[str], explicit_from: str) -> str:
         return explicit_from
     first = sources[0]
     if is_http_url(first):
-        return "video" if (host_matches(first) or urlparse(first).path.lower().endswith(tuple(VIDEO_EXTS))) else "web"
+        path = urlparse(first).path.lower()
+        if host_matches(first) or path.endswith(tuple(VIDEO_EXTS)):
+            return "video"
+        if path.endswith((".pdf", ".epub")):
+            return "book"
+        return "web"
     p = Path(first)
     ext = p.suffix.lower()
     if ext in (".pdf", ".epub") or ext in IMAGE_EXTS or p.is_dir():
@@ -260,31 +292,24 @@ def _ingest_recipe(
     if mode == "video":
         src_entry = acquire_media(item, config, source=sources[0], title=title, author=author, subtitles=subtitles)
         archive = item.resolve(src_entry["archive"])
-        scenes = extract_scenes(archive, item.work_dir / "scenes", threshold=0.25, log=item.log)
-        meta = {"source_type": "video", "title": title or src_entry["title"], "author": author, "source": sources[0]}
+        scenes = extract_scenes(archive, item.ensure_work_dir() / "scenes", threshold=0.25, log=item.log)
+        meta = {"source_type": "video", "title": title or src_entry["title"], "author": author, "source": sanitize_public_url(sources[0])}
         item.data["metadata"] = meta
         item.data["title"] = meta["title"]
         if not draft.exists():
             atomic_write_text(draft, _render_recipe_draft(meta, {"tags": []}))
-        item.record(draft)
+        item.register_note(draft)
         item.save()
         return {"status": "ok", "kind": "recipe", "source_type": "video", "directory": str(d), "draft": str(draft), "scenes": scenes, "source": src_entry}
 
     if mode == "web":
         src = sources[0]
-        if is_http_url(src):
-            raw_bytes, _ = fetch_url(src)
-            html_str = raw_bytes.decode("utf-8", errors="replace")
-        else:
-            p = safe_path(src)
-            require(p.is_file(), f"HTML file not found: {p}")
-            raw_bytes = p.read_bytes()
-            html_str = raw_bytes.decode("utf-8", errors="replace")
+        raw_bytes = fetch_url(src)[0] if is_http_url(src) else safe_path(src).read_bytes()
         raw_html = d / "sources" / "page.html"
         raw_html.parent.mkdir(parents=True, exist_ok=True)
         raw_html.write_bytes(raw_bytes)
         item.record(raw_html)
-        parsed = extract_recipe_html(html_str, url=src if is_http_url(src) else "")
+        parsed = extract_recipe_html(raw_bytes.decode("utf-8", errors="replace"), url=src if is_http_url(src) else "")
         hero_rel: str | None = None
         if parsed.get("image_url") and is_http_url(parsed["image_url"]):
             try:
@@ -297,58 +322,50 @@ def _ingest_recipe(
                 hero_rel = f"images/{hero_file.name}"
             except Exception as exc:
                 item.add_warning(f"Hero image skipped: {exc}")
-        meta = {
-            "source_type": "web",
-            "title": title or parsed["title"],
-            "author": author or parsed.get("author"),
-            "source": src,
-            "extraction": parsed["extraction"],
-        }
+        public_src = sanitize_public_url(src)
+        meta = {"source_type": "web", "title": title or parsed["title"], "author": author or parsed.get("author"), "source": public_src, "extraction": parsed["extraction"]}
         item.data["metadata"] = meta
         item.data["title"] = meta["title"]
-        item.upsert_source({"id": "web-recipe", "kind": "web", "source": src, "title": meta["title"], "content": item.rel(raw_html), "sha256": sha256_file(raw_html), "ready": True})
+        item.upsert_source({"id": "web-recipe", "kind": "web", "source": public_src or src, "title": meta["title"], "content": item.rel(raw_html), "sha256": sha256_file(raw_html), "ready": True})
         atomic_write_text(draft, _render_recipe_draft(meta, parsed, hero_rel=hero_rel))
-        item.record(draft)
+        item.register_note(draft)
         item.data["ready"] = True
         item.save()
         return {"status": "ok", "kind": "recipe", "source_type": "web", "extraction": parsed["extraction"], "directory": str(d), "draft": str(draft)}
 
-    # Book mode (PDF, EPUB, or photographed pages)
-    first = safe_path(sources[0])
-    ext = first.suffix.lower()
+    first = sources[0]
+    ext = Path(urlparse(first).path if is_http_url(first) else first).suffix.lower()
     raw_text = ""
     rendered_pages: list[Path] = []
-    src_entry: dict = {"id": "book-source", "kind": "book", "source": str(first), "ready": True}
+    src_entry: dict = {"id": "book-source", "kind": "book", "source": sanitize_public_url(first) or first, "ready": True}
     if ext == ".pdf":
-        require(first.is_file(), f"PDF not found: {first}")
-        info = pdf_info(first)
+        doc_path, copied, digest = _materialize_document(first, item, default_name="recipe.pdf", copy_source=copy_source)
+        info = pdf_info(doc_path)
         start_pg, end_pg = parse_page_range(pages or page or f"1-{min(info['pages'], 5)}", info["pages"])
-        raw_text = pdf_extract_text(first, start_page=start_pg, end_page=end_pg)
+        raw_text = pdf_extract_text(doc_path, start_page=start_pg, end_page=end_pg)
         text_path = d / "sources" / "pages.txt"
         atomic_write_text(text_path, raw_text)
         item.record(text_path)
-        rendered_pages = pdf_render_pages(first, d / "pages", start_page=start_pg, end_page=end_pg, dpi=200)
+        rendered_pages = pdf_render_pages(doc_path, d / "pages", start_page=start_pg, end_page=end_pg, dpi=200)
         for rp in rendered_pages:
             item.record(rp)
-        src_entry.update(source_sha256=sha256_file(first), source_copied=copy_source, content=item.rel(text_path))
-        if copy_source:
-            copied = d / "sources" / first.name
-            copied.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(first, copied)
-            item.record(copied)
-            src_entry["copied_path"] = item.rel(copied)
+        src_entry.update(source_sha256=digest, source_copied=copied, content=item.rel(text_path))
+        if copied:
+            src_entry["copied_path"] = item.rel(doc_path)
         page_label = page or (f"{start_pg}-{end_pg}" if start_pg != end_pg else str(start_pg))
         book_title, book_author = book or info["title"], author or info["author"]
     elif ext == ".epub":
-        require(first.is_file(), f"EPUB not found: {first}")
-        ep = extract_epub_chapter(first, chapter=chapter or 1, out_images_dir=d / "images")
+        doc_path, copied, digest = _materialize_document(first, item, default_name="recipe.epub", copy_source=copy_source)
+        ep = extract_epub_chapter(doc_path, chapter=chapter or 1, out_images_dir=d / "images")
         raw_text = ep["text"]
         text_path = d / "sources" / "chapter.txt"
         atomic_write_text(text_path, raw_text)
         item.record(text_path)
         for img in ep["images"]:
             item.record(img)
-        src_entry.update(source_sha256=sha256_file(first), content=item.rel(text_path))
+        src_entry.update(source_sha256=digest, source_copied=copied, content=item.rel(text_path))
+        if copied:
+            src_entry["copied_path"] = item.rel(doc_path)
         page_label = page or str(ep["chapter_title"])
         book_title = book or ep["book"]
         book_author = author or (", ".join(ep["authors"]) or None)
@@ -368,21 +385,12 @@ def _ingest_recipe(
             item.record(rp)
         page_label, book_title, book_author = page, book, author
 
-    meta = {
-        "source_type": "book",
-        "title": title or item.slug.replace("-", " ").title(),
-        "author": book_author,
-        "book": book_title,
-        "isbn": isbn,
-        "edition": edition,
-        "page": page_label,
-        "pages_rendered": [item.rel(p) for p in rendered_pages],
-    }
+    meta = {"source_type": "book", "title": title or item.slug.replace("-", " ").title(), "author": book_author, "book": book_title, "isbn": isbn, "edition": edition, "page": page_label, "pages_rendered": [item.rel(p) for p in rendered_pages]}
     item.data["metadata"] = meta
     item.data["title"] = meta["title"]
     item.upsert_source(src_entry)
     atomic_write_text(draft, _render_recipe_draft(meta, {"raw_text": raw_text, "tags": []}))
-    item.record(draft)
+    item.register_note(draft)
     item.data["ready"] = True
     item.save()
     return {"status": "ok", "kind": "recipe", "source_type": "book", "directory": str(d), "pages": meta["pages_rendered"], "draft": str(draft)}
@@ -412,19 +420,19 @@ def _ingest_textbook(
 ) -> dict:
     d = item.directory
     (d / "images").mkdir(exist_ok=True)
-    first = safe_path(sources[0])
-    ext = first.suffix.lower()
+    first = sources[0]
+    ext = Path(urlparse(first).path if is_http_url(first) else first).suffix.lower()
     rendered_paths: list[Path] = []
     extracted_images: list[Path] = []
     chapter_num: int | str | None = chapter
     chapter_title = title
     pages_label = pages
-    src_entry: dict = {"id": "textbook-source", "source": str(first), "ready": True}
+    src_entry: dict = {"id": "textbook-source", "source": sanitize_public_url(first) or first, "ready": True}
 
-    if ext == ".pdf":
-        require(first.is_file(), f"PDF not found: {first}")
-        info = pdf_info(first)
-        toc = pdf_detect_toc(first)
+    if ext == ".pdf" or (is_http_url(first) and ext != ".epub"):
+        doc_path, copied, digest = _materialize_document(first, item, default_name="textbook.pdf", copy_source=copy_source)
+        info = pdf_info(doc_path)
+        toc = pdf_detect_toc(doc_path)
         if pages:
             start_pg, end_pg = parse_page_range(pages, info["pages"])
             if chapter and not chapter_title:
@@ -443,24 +451,20 @@ def _ingest_textbook(
             start_pg, end_pg = 1, info["pages"]
 
         pages_label = f"{start_pg}-{end_pg}" if start_pg != end_pg else str(start_pg)
-        text = pdf_extract_text(first, start_page=start_pg, end_page=end_pg)
+        text = pdf_extract_text(doc_path, start_page=start_pg, end_page=end_pg)
         if render_pages:
-            rendered_paths = pdf_render_pages(first, d / "pages", start_page=start_pg, end_page=end_pg, dpi=dpi)
+            rendered_paths = pdf_render_pages(doc_path, d / "pages", start_page=start_pg, end_page=end_pg, dpi=dpi)
             for rp in rendered_paths:
                 item.record(rp)
-        src_entry.update(kind="pdf", source_sha256=sha256_file(first), source_copied=copy_source)
-        if copy_source:
-            copied = d / "sources" / first.name
-            copied.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(first, copied)
-            item.record(copied)
-            src_entry["copied_path"] = item.rel(copied)
+        src_entry.update(kind="pdf", source_sha256=digest, source_copied=copied)
+        if copied:
+            src_entry["copied_path"] = item.rel(doc_path)
         book_title = book or info["title"]
         book_authors = authors or ([info["author"]] if info.get("author") else [])
         book_isbn, fmt = isbn, "pdf"
     elif ext == ".epub":
-        require(first.is_file(), f"EPUB not found: {first}")
-        ep = extract_epub_chapter(first, chapter=chapter or 1, out_images_dir=d / "images")
+        doc_path, copied, digest = _materialize_document(first, item, default_name="textbook.epub", copy_source=copy_source)
+        ep = extract_epub_chapter(doc_path, chapter=chapter or 1, out_images_dir=d / "images")
         text = ep["text"]
         extracted_images = ep["images"]
         for img in extracted_images:
@@ -470,13 +474,9 @@ def _ingest_textbook(
         book_title = book or ep["book"]
         book_authors = authors or ep["authors"]
         book_isbn, fmt = isbn or ep["isbn"], "epub"
-        src_entry.update(kind="epub", source_sha256=sha256_file(first), source_copied=copy_source)
-        if copy_source:
-            copied = d / "sources" / first.name
-            copied.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(first, copied)
-            item.record(copied)
-            src_entry["copied_path"] = item.rel(copied)
+        src_entry.update(kind="epub", source_sha256=digest, source_copied=copied)
+        if copied:
+            src_entry["copied_path"] = item.rel(doc_path)
     else:
         img_inputs: list[Path] = []
         for s in sources:
@@ -524,20 +524,14 @@ def _ingest_textbook(
     draft = d / "chapter.draft.md"
     if not draft.exists():
         atomic_write_text(draft, "\n".join(draft_lines))
-    item.record(draft)
+    item.register_note(draft)
 
     item.data["title"] = chapter_title
     item.data["metadata"] = {
-        "format": fmt,
-        "book": book_title,
-        "authors": book_authors,
-        "edition": edition,
-        "isbn": book_isbn,
-        "chapter": chapter_num,
-        "pages": pages_label,
+        "format": fmt, "book": book_title, "authors": book_authors, "edition": edition,
+        "isbn": book_isbn, "chapter": chapter_num, "pages": pages_label,
         "pages_rendered": [item.rel(p) for p in rendered_paths],
-        "images": [item.rel(p) for p in extracted_images],
-        "cropped_figures": [],
+        "images": [item.rel(p) for p in extracted_images], "cropped_figures": [],
     }
     item.upsert_source(src_entry)
     item.data["ready"] = True
@@ -606,22 +600,9 @@ def ingest(
             return {"status": "ok", "kind": "video", "directory": str(item.directory), "manifest": str(item.manifest_path), "warnings": item.data["warnings"], **src}
 
         if resolved_kind == "podcast":
-            first = sources[0]
-            feed_info = feed_ep = None
-            if _is_feed_url_or_path(first):
-                raw = fetch_url(first)[0] if is_http_url(first) else safe_path(first).read_bytes()
-                feed_info = parse_feed(raw, source_url=first)
-                feed_ep = pick_episode(feed_info["episodes"], episode)
-                require(feed_ep["audio_url"], f"Episode '{feed_ep['title']}' lacks an audio enclosure URL")
-            elif is_http_url(first) and not urlparse(first).path.lower().endswith(tuple(AUDIO_EXTS)) and not host_matches(first):
-                head, ctype = sniff_url(first)
-                if "xml" in ctype.lower() or "rss" in ctype.lower() or looks_like_feed(head):
-                    raw = fetch_url(first)[0]
-                    feed_info = parse_feed(raw, source_url=first)
-                    feed_ep = pick_episode(feed_info["episodes"], episode)
-                    require(feed_ep["audio_url"], f"Episode '{feed_ep['title']}' lacks an audio enclosure URL")
+            feed_info, feed_ep = _resolve_podcast_source(sources[0], episode)
             src = acquire_media(
-                item, config, source=first, source_id=source_id, title=title, author=author, show=show, date=date,
+                item, config, source=sources[0], source_id=source_id, title=title, author=author, show=show, date=date,
                 audio_only=True, subtitles=subtitles, language=language, model=model, diarize=diarize,
                 num_speakers=num_speakers, feed_episode=feed_ep, feed_info=feed_info,
             )
@@ -633,21 +614,13 @@ def ingest(
                 subtitles=subtitles, skip_transcript=True,
             )
             archive = item.resolve(src["archive"])
-            montages = build_montage(archive, item.work_dir / "montage", interval=montage_interval, log=item.log)
+            montages = build_montage(archive, item.ensure_work_dir() / "montage", interval=montage_interval, log=item.log)
             if event:
                 item.data["metadata"]["event"] = event
             if date:
                 item.data["metadata"]["date"] = format_date(date)
             item.save()
-            return {
-                "status": "ok",
-                "kind": "conference",
-                "directory": str(item.directory),
-                "manifest": str(item.manifest_path),
-                "archive": str(archive),
-                "montages": [str(m) for m in montages],
-                "duration": src["duration"],
-            }
+            return {"status": "ok", "kind": "conference", "directory": str(item.directory), "manifest": str(item.manifest_path), "archive": str(archive), "montages": [str(m) for m in montages], "duration": src["duration"]}
 
         if resolved_kind == "recipe":
             return _ingest_recipe(
@@ -674,6 +647,8 @@ def _detect_add_kind(source: str, explicit: str) -> str:
         path = urlparse(source).path.lower()
         if path.endswith(".pdf"):
             return "pdf"
+        if path.endswith(".epub"):
+            return "epub"
         if path.endswith((".xml", ".rss", ".atom")) or "rss" in path or path.endswith(tuple(AUDIO_EXTS)):
             return "podcast"
         if host_matches(source) or path.endswith(tuple(VIDEO_EXTS)):
@@ -691,7 +666,7 @@ def _detect_add_kind(source: str, explicit: str) -> str:
         return "epub"
     if ext in TEXT_EXTS:
         return "markdown"
-    if ext in AUDIO_EXTS:
+    if ext in (".xml", ".rss", ".atom") or ext in AUDIO_EXTS:
         return "podcast"
     if ext in VIDEO_EXTS:
         return "video"
@@ -712,31 +687,42 @@ def add_source(
     subtitles: str | Path | None = None,
     language: str | None = None,
     chapter: str | None = None,
+    episode: str = "0",
     copy_source: bool = False,
 ) -> dict:
-    """Add a heterogeneous source (web, pdf, epub, markdown, video, podcast) to an existing item."""
+    """Add a heterogeneous source (web, pdf, epub, markdown, video, podcast/RSS) to an existing item."""
     resolved_kind = _detect_add_kind(source, kind)
     with Item.open(directory, readonly=False) as item:
-        existing = item.find_source(url_or_path=source)
-        if existing is not None:
-            return {"status": "ok", "resumed": True, "directory": str(item.directory), "source": existing}
+        existing_url = item.find_source(url_or_path=source)
+        if existing_url is not None and (source_id is None or existing_url.get("id") == source_id):
+            return {"status": "ok", "resumed": True, "directory": str(item.directory), "source": existing_url}
 
         idx = len(item.data.get("sources", [])) + 1
         stem = Path(urlparse(source).path or source).stem
         src_id = validate_id(source_id or f"src-{idx:02d}-{slugify(label or stem, max_words=3)}")
+        # Refuse reusing an existing ID for a different source BEFORE creating directories or writing files.
+        owner = item.find_source(source_id=src_id)
+        if owner is not None:
+            require(owner.get("source") == source or owner.get("source") == sanitize_public_url(source), f"Source ID '{src_id}' already belongs to a different source")
+            return {"status": "ok", "resumed": True, "directory": str(item.directory), "source": owner}
+
         subdir = f"sources/{src_id}"
         src_dir = item.resolve(subdir)
         src_dir.mkdir(parents=True, exist_ok=True)
         remote = is_http_url(source)
 
         if resolved_kind in ("video", "podcast"):
+            feed_info = feed_ep = None
+            if resolved_kind == "podcast":
+                feed_info, feed_ep = _resolve_podcast_source(source, episode)
             entry = acquire_media(
                 item, config, source=source, source_id=src_id, title=label,
                 audio_only=(resolved_kind == "podcast"), subtitles=subtitles,
-                language=language, subdir=subdir,
+                language=language, feed_episode=feed_ep, feed_info=feed_info, subdir=subdir,
             )
             return {"status": "ok", "directory": str(item.directory), "source": entry}
 
+        public_source = sanitize_public_url(source) if remote else source
         if resolved_kind == "web":
             raw_bytes = fetch_url(source)[0] if remote else safe_path(source).read_bytes()
             raw_html = src_dir / "raw.html"
@@ -745,45 +731,28 @@ def add_source(
             src_title = label or parsed["title"] or src_id
             content_md = src_dir / "content.md"
             atomic_write_text(content_md, f"# {src_title}\n\n{parsed['text']}\n")
-            meta = {"id": src_id, "kind": "web", "url": source, "title": src_title, "author": parsed["author"], "date": parsed["date"], "sha256": sha256_file(raw_html), "fetched_at": datetime.now(timezone.utc).isoformat()}
+            meta = {"id": src_id, "kind": "web", "url": public_source, "title": src_title, "author": parsed["author"], "date": parsed["date"], "sha256": sha256_file(raw_html), "fetched_at": datetime.now(timezone.utc).isoformat()}
             atomic_write_json(src_dir / "meta.json", meta)
             item.record(raw_html)
             item.record(content_md)
-            entry = {"id": src_id, "kind": "web", "source": source, "title": src_title, "author": parsed["author"], "date": parsed["date"], "content": item.rel(content_md), "sha256": meta["sha256"], "word_count": len(parsed["text"].split()), "ready": True}
+            entry = {"id": src_id, "kind": "web", "source": public_source, "title": src_title, "author": parsed["author"], "date": parsed["date"], "content": item.rel(content_md), "sha256": meta["sha256"], "word_count": len(parsed["text"].split()), "ready": True}
         elif resolved_kind == "pdf":
-            pdf_name = Path(urlparse(source).path).name or f"{src_id}.pdf"
-            if not pdf_name.lower().endswith(".pdf"):
-                pdf_name += ".pdf"
-            if remote:
-                pdf_path = src_dir / pdf_name
-                download_url(source, pdf_path)
-                copied = True
-            else:
-                local_pdf = safe_path(source)
-                require(local_pdf.is_file(), f"PDF not found: {local_pdf}")
-                copied = copy_source
-                if copy_source:
-                    pdf_path = src_dir / pdf_name
-                    shutil.copy2(local_pdf, pdf_path)
-                else:
-                    pdf_path = local_pdf
+            pdf_path, copied, digest = _materialize_document(source, item, default_name=f"{src_id}.pdf", copy_source=True if remote else copy_source)
             info = pdf_info(pdf_path)
             text = pdf_extract_text(pdf_path)
             content_txt = src_dir / "content.txt"
             atomic_write_text(content_txt, text)
             item.record(content_txt)
-            if copied:
-                item.record(pdf_path)
-            entry = {"id": src_id, "kind": "pdf", "source": source, "title": label or info["title"] or pdf_path.stem, "author": info["author"], "pages": info["pages"], "content": item.rel(content_txt), "sha256": sha256_file(pdf_path), "source_copied": copied, "word_count": len(text.split()), "ready": True}
+            entry = {"id": src_id, "kind": "pdf", "source": public_source, "title": label or info["title"] or pdf_path.stem, "author": info["author"], "pages": info["pages"], "content": item.rel(content_txt), "sha256": digest, "source_copied": copied, "word_count": len(text.split()), "ready": True}
         elif resolved_kind == "epub":
-            ep_path = safe_path(source)
+            ep_path, copied, digest = _materialize_document(source, item, default_name=f"{src_id}.epub", copy_source=True if remote else copy_source)
             ep = extract_epub_chapter(ep_path, chapter=chapter or 1, out_images_dir=src_dir / "images")
             content_txt = src_dir / "content.txt"
             atomic_write_text(content_txt, ep["text"])
             item.record(content_txt)
             for img in ep["images"]:
                 item.record(img)
-            entry = {"id": src_id, "kind": "epub", "source": source, "title": label or ep["chapter_title"], "book": ep["book"], "content": item.rel(content_txt), "sha256": sha256_file(ep_path), "word_count": len(ep["text"].split()), "ready": True}
+            entry = {"id": src_id, "kind": "epub", "source": public_source, "title": label or ep["chapter_title"], "book": ep["book"], "content": item.rel(content_txt), "sha256": digest, "source_copied": copied, "word_count": len(ep["text"].split()), "ready": True}
         elif resolved_kind == "markdown":
             src_p = safe_path(source)
             require(src_p.is_file(), f"Text file not found: {src_p}")
@@ -791,7 +760,7 @@ def add_source(
             shutil.copy2(src_p, dest)
             item.record(dest)
             props, body = parse_markdown(dest.read_text(encoding="utf-8-sig"))
-            entry = {"id": src_id, "kind": "markdown", "source": source, "title": label or extract_title(props, body, src_p.stem), "author": props.get("author") or props.get("speaker"), "date": props.get("date"), "content": item.rel(dest), "sha256": sha256_file(dest), "word_count": len(body.split()), "ready": True}
+            entry = {"id": src_id, "kind": "markdown", "source": src_p.name, "title": label or extract_title(props, body, src_p.stem), "author": props.get("author") or props.get("speaker"), "date": props.get("date"), "content": item.rel(dest), "sha256": sha256_file(dest), "word_count": len(body.split()), "ready": True}
         else:
             require(False, f"Unsupported source kind: {resolved_kind}")
 
@@ -801,7 +770,7 @@ def add_source(
 
 
 def scaffold_item(directory: Path) -> dict:
-    """Generate `synthesis.md` (dossier) or `README.md` (conference)."""
+    """Generate editable `synthesis.md` (dossier) or `README.md` (conference)."""
     with Item.open(directory, readonly=False) as item:
         if item.kind == "conference":
             item.close()
@@ -837,9 +806,15 @@ def scaffold_item(directory: Path) -> dict:
         ]
         for s in sources:
             lines.extend([f"## {s.get('title') or s['id']}", "", f"Source file: `{s.get('content') or s.get('transcript', '')}`", ""])
-        lines.extend(["## References", *[f"- **{s.get('title') or s['id']}** ({s['kind']}): {s['source']}" for s in sources], ""])
+        refs = []
+        for s in sources:
+            raw_ref = str(s.get("source") or "")
+            display_ref = sanitize_public_url(raw_ref) if is_http_url(raw_ref) else (s.get("content") or Path(raw_ref).name)
+            refs.append(f"- **{s.get('title') or s['id']}** ({s['kind']}): {display_ref}")
+        lines.extend(["## References", *refs, ""])
         atomic_write_text(synth, "\n".join(lines))
-        item.record(synth)
+        # Editable scaffold note: tracked under `notes`, NOT hashed in `files`.
+        item.register_note(synth)
         item.save()
         return {"status": "ok", "already_exists": False, "path": str(synth)}
 
@@ -894,17 +869,11 @@ def set_talks(
             (item.directory / folder / "images").mkdir(parents=True, exist_ok=True)
             talk_id = validate_id(str(raw.get("abstract") or raw.get("id") or f"talk-{idx:02d}").strip())
             parsed.append({
-                "number": idx,
-                "id": talk_id,
-                "title": talk_title,
-                "speaker": raw.get("speaker") or None,
-                "affiliation": raw.get("affiliation") or None,
-                "start_sec": round(start_s, 3),
-                "end_sec": round(end_s, 3),
-                "start_hms": format_hms(start_s),
-                "end_hms": format_hms(end_s),
-                "folder": folder,
-                "summary_file": f"{folder}/{talk_id}.md",
+                "number": idx, "id": talk_id, "title": talk_title,
+                "speaker": raw.get("speaker") or None, "affiliation": raw.get("affiliation") or None,
+                "start_sec": round(start_s, 3), "end_sec": round(end_s, 3),
+                "start_hms": format_hms(start_s), "end_hms": format_hms(end_s),
+                "folder": folder, "summary_file": f"{folder}/{talk_id}.md",
             })
 
         backend = None
@@ -960,7 +929,7 @@ def transcribe_talks(
                 require(cues, f"No session subtitle cues fell inside talk {talk['number']}")
                 atomic_write_text(out_srt, render_srt(cues))
             else:
-                tmp_wav = item.work_dir / f"talk-{talk['number']:02d}.wav"
+                tmp_wav = item.ensure_work_dir() / f"talk-{talk['number']:02d}.wav"
                 try:
                     extract_wav(archive, tmp_wav, start=start_s, duration=end_s - start_s, log=item.log)
                     cues, _ = transcribe_audio(
@@ -986,7 +955,7 @@ def transcribe_talks(
 
 
 def build_conference_index(directory: Path) -> dict:
-    """Write or refresh conference `README.md` Map of Content."""
+    """Write or refresh editable conference `README.md` Map of Content."""
     with Item.open(directory, readonly=False) as item:
         talks = item.data.get("talks", [])
         require(talks, "No talks registered; run `summarizer talks set` first")
@@ -997,7 +966,7 @@ def build_conference_index(directory: Path) -> dict:
             "type": "conference",
             "event": meta.get("event"),
             "date": meta.get("date"),
-            "source": src.get("source"),
+            "source": sanitize_public_url(src.get("source")),
             "duration": format_hms(float(meta.get("duration") or src.get("duration"))) if (meta.get("duration") or src.get("duration")) else None,
             "talks": len(talks),
             "tags": ["conference"],
@@ -1014,7 +983,7 @@ def build_conference_index(directory: Path) -> dict:
         ]
         readme = item.directory / "README.md"
         atomic_write_text(readme, "\n".join(lines))
-        item.record(readme)
+        item.register_note(readme)
         item.save()
         return {"status": "ok", "directory": str(item.directory), "index": str(readme), "talks": len(talks)}
 
@@ -1031,7 +1000,8 @@ def _resolve_media_target(directory: Path, talk: int | None) -> tuple[Path, Path
                 t = next((x for x in item.data.get("talks", []) if x["number"] == talk), None)
                 require(t is not None, f"Talk #{talk} not found")
                 assert t is not None
-                return archive, item.resolve(t["folder"]) / "candidates", float(t["start_sec"]), float(t["end_sec"]), item.work_dir / "commands.log"
+                # Store talk visual candidates inside `.work/talks/<folder>` so `clean --apply` sweeps them.
+                return archive, item.work_dir / "talks" / t["folder"], float(t["start_sec"]), float(t["end_sec"]), item.work_dir / "commands.log"
             return archive, item.work_dir, None, None, item.work_dir / "commands.log"
     mkvs = sorted(d.glob("*.mkv"))
     require(mkvs, f"No video archive found in {d}")
@@ -1097,7 +1067,7 @@ def run_visuals(
     t_end = parse_timestamp(end) if end else talk_end
 
     if action == "overview":
-        paths, times = extract_overview(archive, base_out / "overview", count=12, log=log)
+        paths, times = extract_overview(archive, base_out / "overview", count=12, start=t_start, end=t_end, log=log)
         return {"status": "ok", "archive": str(archive), "frames": [str(p) for p in paths], "timestamps": times}
     if action == "burst":
         require(at, "Provide --at timestamp(s) in seconds")

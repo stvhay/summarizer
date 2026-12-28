@@ -15,7 +15,7 @@ class DocsRecipesTextbooksTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as raw:
             tmp = Path(raw).resolve()
             ws = tmp / "local"
-            env = {"SUMMARIZER_CONFIG": str(tmp / "cfg.toml")}
+            env = {"SUMMARIZER_CONFIG": str(tmp / "cfg.toml"), "SUMMARIZER_ALLOW_PRIVATE_NET": "1"}
             site = tmp / "site"
             site.mkdir()
             make_image(site / "hero.jpg", color="orange", size="320x240")
@@ -78,7 +78,7 @@ class DocsRecipesTextbooksTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as raw:
             tmp = Path(raw).resolve()
             ws = tmp / "local"
-            env = {"SUMMARIZER_CONFIG": str(tmp / "cfg.toml")}
+            env = {"SUMMARIZER_CONFIG": str(tmp / "cfg.toml"), "SUMMARIZER_ALLOW_PRIVATE_NET": "1"}
 
             pdf = make_minimal_pdf(
                 tmp / "linalg.pdf",

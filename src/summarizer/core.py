@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import fcntl
 import hashlib
+import http.client
+import ipaddress
 import os
 from pathlib import Path
 import re
+import socket
+import ssl
 import subprocess
 import tempfile
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 import urllib.request
 
 FFMPEG = ["ffmpeg", "-v", "error", "-nostdin", "-n"]
@@ -25,6 +29,19 @@ TEXT_EXTS = {".md", ".markdown", ".txt", ".rst"}
 
 _SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_SECRET_QUERY_KEYS = {
+    "auth", "token", "access_token", "id_token", "refresh_token",
+    "key", "apikey", "api_key", "secret", "sig", "signature",
+    "x-amz-signature", "x-amz-credential", "x-amz-security-token",
+    "expires", "policy", "key-pair-id", "password", "passwd", "session", "jwt",
+}
+
+
+def _is_secret_query_key(key: str) -> bool:
+    low = key.lower()
+    return low in _SECRET_QUERY_KEYS or any(
+        frag in low for frag in ("signature", "token", "secret", "apikey", "api_key", "passwd", "password", "credential", "amz-")
+    )
 
 
 class SummarizerError(ValueError):
@@ -131,20 +148,57 @@ def run_cmd(
     env: dict[str, str] | None = None,
     input_bytes: bytes | None = None,
 ) -> bytes:
-    """Run a subprocess, optionally append output to log, and raise SummarizerError on failure."""
+    """Execute a subprocess, optionally append output to a private (0600) log, and raise on failure."""
     str_args = [str(a) for a in args]
     result = subprocess.run(str_args, capture_output=True, env=env, input=input_bytes)
     if log is not None:
         log.parent.mkdir(parents=True, exist_ok=True)
-        with log.open("ab") as stream:
-            stream.write(("\n$ " + repr(str_args) + "\n").encode("utf-8"))
-            stream.write(result.stdout + result.stderr)
+        fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+            with os.fdopen(fd, "ab", closefd=False) as stream:
+                stream.write(("\n$ " + repr(str_args) + "\n").encode("utf-8"))
+                stream.write(result.stdout + result.stderr)
+        finally:
+            os.close(fd)
     require(
         result.returncode == 0,
         f"Command failed ({str_args[0]}); "
         + (f"see {log}" if log is not None else result.stderr.decode(errors="replace")[-2000:]),
     )
     return result.stdout
+
+
+def allow_private_net() -> bool:
+    """Return True only when private/loopback HTTP access is explicitly opted in."""
+    return os.environ.get("SUMMARIZER_ALLOW_PRIVATE_NET") == "1"
+
+
+def is_secret_url(url: str) -> bool:
+    """Return True if URL carries userinfo credentials or signing/auth query parameters."""
+    parsed = urlparse(url.strip())
+    if parsed.username or parsed.password:
+        return True
+    return any(_is_secret_query_key(k) for k, _ in parse_qsl(parsed.query, keep_blank_values=True))
+
+
+def sanitize_public_url(url: str | None) -> str | None:
+    """Strip credentials and sensitive query params; return None for non-HTTP(S) paths."""
+    if not url or not isinstance(url, str):
+        return None
+    cleaned = url.strip()
+    if not is_http_url(cleaned):
+        return None
+    parsed = urlparse(cleaned)
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = f"{host}:{parsed.port}" if parsed.port else host
+    filtered_q = [(k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=True) if not _is_secret_query_key(k)]
+    return urlunparse((parsed.scheme, netloc, parsed.path, parsed.params, urlencode(filtered_q), parsed.fragment))
 
 
 def is_http_url(raw: str) -> bool:
@@ -165,15 +219,110 @@ def _require_http_url(url: str) -> str:
     return cleaned
 
 
+def _is_public_ip(ip_str: str) -> bool:
+    clean = ip_str.split("%", 1)[0]
+    addr = ipaddress.ip_address(clean)
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return addr.is_global and not addr.is_multicast and not addr.is_reserved
+
+
+def _resolve_and_check_host(hostname: str, port: int) -> str:
+    """Resolve hostname and require all addresses to be public unless opted in; return pinned IP."""
+    try:
+        infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise SummarizerError(f"Failed resolving host '{hostname}': {exc}") from exc
+    require(infos, f"No addresses resolved for host '{hostname}'")
+    ips = [info[4][0] for info in infos]
+    if not allow_private_net():
+        for ip_str in ips:
+            require(
+                _is_public_ip(ip_str),
+                f"Refused non-public address {ip_str} for host '{hostname}' (set SUMMARIZER_ALLOW_PRIVATE_NET=1 to allow local networks)",
+            )
+    return ips[0]
+
+
+def _check_and_pin_url(url: str, ip_map: dict[tuple[str, int], str]) -> str:
+    target = _require_http_url(url)
+    parsed = urlparse(target)
+    host = parsed.hostname or ""
+    require(host, f"Missing hostname in URL: {url}")
+    port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+    pinned = _resolve_and_check_host(host, port)
+    ip_map[(host.lower(), port)] = pinned
+    return target
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, host: str, port: int | None = None, *, ip_map: dict[tuple[str, int], str], **kwargs):
+        super().__init__(host, port, **kwargs)
+        self._ip_map = ip_map
+
+    def connect(self) -> None:
+        port = self.port or 80
+        pinned = self._ip_map.get((self.host.lower(), port)) or _resolve_and_check_host(self.host, port)
+        self.sock = socket.create_connection((pinned, port), self.timeout, self.source_address)
+        if self._tunnel_host:
+            self._tunnel()
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, host: str, port: int | None = None, *, ip_map: dict[tuple[str, int], str], context: ssl.SSLContext | None = None, **kwargs):
+        super().__init__(host, port, context=context, **kwargs)
+        self._ip_map = ip_map
+
+    def connect(self) -> None:
+        port = self.port or 443
+        pinned = self._ip_map.get((self.host.lower(), port)) or _resolve_and_check_host(self.host, port)
+        raw_sock = socket.create_connection((pinned, port), self.timeout, self.source_address)
+        server_hostname = self._tunnel_host if self._tunnel_host else self.host
+        if self._tunnel_host:
+            self.sock = raw_sock
+            self._tunnel()
+        self.sock = self._context.wrap_socket(raw_sock, server_hostname=server_hostname)
+
+
+class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, ip_map: dict[tuple[str, int], str]):
+        super().__init__()
+        self._ip_map = ip_map
+
+    def http_open(self, req):  # type: ignore[override]
+        return self.do_open(lambda host, **kw: _PinnedHTTPConnection(host, ip_map=self._ip_map, **kw), req)
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, ip_map: dict[tuple[str, int], str]):
+        super().__init__()
+        self._ip_map = ip_map
+
+    def https_open(self, req):  # type: ignore[override]
+        return self.do_open(
+            lambda host, **kw: _PinnedHTTPSConnection(host, ip_map=self._ip_map, context=self._context, **kw),
+            req,
+        )
+
+
 class _HttpOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def __init__(self, ip_map: dict[tuple[str, int], str]):
+        super().__init__()
+        self._ip_map = ip_map
+
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
-        _require_http_url(newurl)
+        _check_and_pin_url(newurl, self._ip_map)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def _open_http(url: str, *, timeout: int):
-    target = _require_http_url(url)
-    opener = urllib.request.build_opener(_HttpOnlyRedirectHandler())
+    ip_map: dict[tuple[str, int], str] = {}
+    target = _check_and_pin_url(url, ip_map)
+    opener = urllib.request.build_opener(
+        _PinnedHTTPHandler(ip_map),
+        _PinnedHTTPSHandler(ip_map),
+        _HttpOnlyRedirectHandler(ip_map),
+    )
     req = urllib.request.Request(target, headers={"User-Agent": USER_AGENT})
     return opener.open(req, timeout=timeout)
 

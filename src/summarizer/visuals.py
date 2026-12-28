@@ -8,7 +8,7 @@ import re
 import shutil
 import subprocess
 
-from .core import FFMPEG_FORCE, require, run_cmd, safe_path, stamp_ms
+from .core import FFMPEG_FORCE, contained_path, require, run_cmd, safe_path, stamp_ms
 
 
 def _probe_duration(archive: Path) -> float:
@@ -23,11 +23,23 @@ def _clear_glob(directory: Path, pattern: str) -> None:
                 old.unlink()
 
 
-def extract_overview(archive: Path, out_dir: Path, *, count: int = 12, log: Path | None = None) -> tuple[list[Path], list[float]]:
-    """Extract evenly spaced overview JPEG frames."""
+def extract_overview(
+    archive: Path,
+    out_dir: Path,
+    *,
+    count: int = 12,
+    start: float | None = None,
+    end: float | None = None,
+    log: Path | None = None,
+) -> tuple[list[Path], list[float]]:
+    """Extract evenly spaced overview JPEG frames within [start, end]."""
     require(count > 0, "Frame count must be positive")
     duration = _probe_duration(archive)
-    times = [duration * (i + 0.5) / count for i in range(count)]
+    t_start = 0.0 if start is None else start
+    t_end = duration if end is None else min(end, duration)
+    require(0.0 <= t_start < t_end, "Invalid overview window")
+    span = t_end - t_start
+    times = [t_start + span * (i + 0.5) / count for i in range(count)]
     out_dir.mkdir(parents=True, exist_ok=True)
     _clear_glob(out_dir, "overview-*.jpg")
     outputs: list[Path] = []
@@ -270,7 +282,8 @@ def optimize_images(
         dest_name = names[idx] if names else src_path.name
         if not Path(dest_name).suffix:
             dest_name += src_path.suffix or ".jpg"
-        dest = safe_path(out_dir / dest_name)
+        require(bool(re.fullmatch(r"[A-Za-z0-9._-]+", dest_name)) and dest_name not in (".", ".."), f"Invalid output image name: {dest_name}")
+        dest = contained_path(out_dir, dest_name)
         if has_magick:
             run_cmd(["magick", src_path, "-strip", "-quality", str(quality), "-resize", f"{max_width}x>", dest], log=log)
         else:

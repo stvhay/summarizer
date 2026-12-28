@@ -236,10 +236,10 @@ print(json.dumps([
     args = [str(wav_path), str(seg_model), str(emb_model), str(num_spk), str(threshold)]
     try:
         import sherpa_onnx  # noqa: F401
-        cmd = [sys.executable, "-c", script, *args]
+        cmd = [sys.executable, "-P", "-c", script, *args]
     except ImportError:
         require(shutil.which("uv"), "sherpa-onnx not installed; install the [diarize] extra or ensure `uv` is available")
-        cmd = ["uv", "run", "--no-project", "--with", "sherpa-onnx", "python", "-c", script, *args]
+        cmd = ["uv", "run", "--no-project", "--with", "sherpa-onnx>=1.10,<2", "python", "-P", "-c", script, *args]
     proc = subprocess.run(cmd, capture_output=True, text=True)
     require(proc.returncode == 0, f"sherpa-onnx diarization failed: {proc.stderr[-1500:]}")
     raw = json.loads(proc.stdout)
@@ -299,8 +299,15 @@ def align_speakers(cues: list[Cue], segments: list[DiarizeSegment], *, max_gap_m
         assigned.append(best_spk)
 
     for i in range(1, len(assigned) - 1):
-        if assigned[i - 1] and assigned[i - 1] == assigned[i + 1] and assigned[i] != assigned[i - 1]:
-            if cues[i].end_ms - cues[i].start_ms <= 1500:
-                assigned[i] = assigned[i - 1]
+        if (
+            assigned[i] is not None
+            and assigned[i - 1]
+            and assigned[i - 1] == assigned[i + 1]
+            and assigned[i] != assigned[i - 1]
+            and cues[i].end_ms - cues[i].start_ms <= 1500
+            and cues[i].start_ms - cues[i - 1].end_ms <= max_gap_ms
+            and cues[i + 1].start_ms - cues[i].end_ms <= max_gap_ms
+        ):
+            assigned[i] = assigned[i - 1]
 
     return [Cue(c.start_ms, c.end_ms, c.text, assigned[i] or c.speaker) for i, c in enumerate(cues)]

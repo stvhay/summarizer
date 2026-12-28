@@ -9,12 +9,23 @@ import re
 
 from .core import FFMPEG, FFMPEG_FORCE, require, run_cmd, stamp_ms
 
-_SPEAKER_PREFIX_RE = re.compile(r"^(SPEAKER_\d{2}|Speaker\s+\d+|[A-Z][A-Za-z0-9 .'-]{1,30}):\s+(.+)$", re.DOTALL)
+_SPEAKER_PREFIX_RE = re.compile(r"^(SPEAKER_\d{2}|Speaker\s+\d+|[A-Z][A-Za-z0-9.'-]*(?:[ \t]+[A-Za-z0-9.'-]+){0,4}):[ \t]+(.+)$", re.DOTALL)
+_SPEAKER_LABEL_RE = re.compile(r"^(?:SPEAKER_\d{2}|Speaker\s+\d+|[A-Z][A-Za-z0-9.'-]*(?:[ \t]+[A-Za-z0-9.'-]+){0,4})$")
 _VTT_VOICE_RE = re.compile(r"^<v\s+([^>]+)>(.+)$", re.DOTALL)
 _NON_SPEAKER_WORDS = {
     "note", "warning", "tip", "step", "example", "figure", "table", "equation",
     "summary", "chapter", "part", "section", "title", "source", "caption", "music",
 }
+
+
+def validate_speaker_name(name: str) -> str:
+    """Validate that a speaker name is single-line, colon-free, and round-trips through SRT parsing."""
+    cleaned = name.strip()
+    require(bool(cleaned), "Speaker name cannot be empty")
+    require(":" not in cleaned and "\n" not in cleaned and "\r" not in cleaned, f"Invalid speaker name '{name}': must be single-line without ':'")
+    require(cleaned.lower() not in _NON_SPEAKER_WORDS, f"Reserved label cannot be used as speaker name: '{name}'")
+    require(bool(_SPEAKER_LABEL_RE.fullmatch(cleaned)), f"Invalid speaker name '{name}'; start with a capital letter and use letters, digits, spaces, ., ', or -")
+    return cleaned
 
 
 @dataclass(frozen=True)
@@ -41,7 +52,7 @@ def _split_speaker_prefix(text: str) -> tuple[str | None, str]:
         candidate = match.group(1).strip()
         if candidate.lower() in _NON_SPEAKER_WORDS:
             return None, stripped
-        if re.fullmatch(r"(?:SPEAKER_\d{2}|Speaker\s+\d+|[A-Z][a-z]+(?:\s+[A-Z][a-z]+){0,2})", candidate):
+        if _SPEAKER_LABEL_RE.fullmatch(candidate):
             return candidate, match.group(2).strip()
     return None, stripped
 
@@ -131,12 +142,12 @@ def dedupe_rolling_cues(cues: list[Cue]) -> list[Cue]:
             continue
         prev = cleaned[-1]
         prev_lines = [ln.strip() for ln in prev.text.splitlines() if ln.strip()]
-        if prev_lines and len(lines) > 1 and lines[0] == prev_lines[-1]:
+        if prev.speaker == cue.speaker and prev_lines and len(lines) > 1 and lines[0] == prev_lines[-1] and cue.start_ms <= prev.end_ms + 1500:
             lines = lines[1:]
         joined = "\n".join(lines).strip()
         if not joined:
             continue
-        if prev.speaker == cue.speaker and cue.start_ms - prev.start_ms <= 1500 and joined.startswith(prev.text):
+        if prev.speaker == cue.speaker and cue.start_ms - prev.start_ms <= 1500 and cue.start_ms <= prev.end_ms + 300 and joined.startswith(prev.text):
             cleaned[-1] = Cue(prev.start_ms, max(prev.end_ms, cue.end_ms), joined, prev.speaker)
             continue
         if prev.speaker == cue.speaker and joined == prev.text and cue.start_ms <= prev.end_ms + 300:
@@ -164,7 +175,12 @@ def parse_json3(text: str, *, dedupe: bool = True) -> list[Cue]:
 def parse_podcast_json(text: str) -> list[Cue]:
     """Parse Podcasting 2.0 JSON transcript (`{segments: [...]}`) into Cue objects."""
     data = json.loads(text)
-    segments = data.get("segments", data if isinstance(data, list) else [])
+    if isinstance(data, dict):
+        segments = data.get("segments", [])
+    elif isinstance(data, list):
+        segments = data
+    else:
+        segments = []
     cues: list[Cue] = []
     for seg in segments:
         body = str(seg.get("body") or seg.get("text") or "").strip()

@@ -6,6 +6,7 @@ from datetime import date
 import re
 
 MD_LINK_RE = re.compile(r"(!?)\[([^\]]*)\]\(([^)\n]+)\)")
+CODE_SPAN_SPLIT_RE = re.compile(r"(```.*?```|~~~.*?~~~|`[^`\n]+`)", re.DOTALL)
 
 PREFERRED_KEY_ORDER = [
     "title",
@@ -103,9 +104,9 @@ def _parse_scalar(raw: str) -> object:
 
 
 def parse_yaml_block(block: str) -> dict:
-    """Parse a flat or single-nested YAML mapping into a Python dictionary."""
+    """Parse a flat or single-nested YAML mapping (splitting strictly on LF to block line-sep injection)."""
     result: dict = {}
-    lines = block.splitlines()
+    lines = block.replace("\r\n", "\n").split("\n")
     i = 0
     while i < len(lines):
         line = lines[i]
@@ -237,9 +238,32 @@ def _needs_quotes(text: str) -> bool:
         return True
     if text[0] in ("-", "?", ":", "[", "]", "{", "}", "#", "&", "*", "!", "|", ">", "'", '"', "%", "@", "`"):
         return True
-    if ": " in text or text.endswith(":") or " #" in text or "\n" in text:
+    if ": " in text or text.endswith(":") or " #" in text:
+        return True
+    if any(ord(ch) < 0x20 or ch in ("\x7f", "\x85", "\u2028", "\u2029") for ch in text):
         return True
     return bool(re.fullmatch(r"\d+:\d+(?::\d+)?", text))
+
+
+def _escape_yaml_double(text: str) -> str:
+    out: list[str] = []
+    for ch in text:
+        code = ord(ch)
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif code < 0x20 or ch in ("\x7f", "\x85", "\u2028", "\u2029"):
+            out.append(f"\\u{code:04x}")
+        else:
+            out.append(ch)
+    return "".join(out)
 
 
 def _format_yaml_scalar(value: object) -> str:
@@ -253,8 +277,7 @@ def _format_yaml_scalar(value: object) -> str:
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
         return text
     if _needs_quotes(text) or '"' in text or "'" in text:
-        escaped = text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
-        return f'"{escaped}"'
+        return f'"{_escape_yaml_double(text)}"'
     return text
 
 
