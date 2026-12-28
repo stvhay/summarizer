@@ -1643,9 +1643,20 @@ class RegressionsTest(unittest.TestCase):
             with patch.object(docs_mod, "_EPUB_TOTAL_MAX_BYTES", 1200):
                 ch1 = extract_epub_chapter(ep, chapter=1)
                 self.assertIn("x" * 100, ch1["text"])
-            with patch.object(docs_mod, "_EPUB_TOTAL_MAX_BYTES", 900):
+            ep_big = tmp / "budget_big.epub"
+            big_body_html = '<html><body><h1 id="a" name="b">Title</h1><p>' + ("x" * 1350) + '</p></body></html>'
+            with zipfile.ZipFile(ep_big, "w") as zf:
+                zf.writestr("mimetype", "application/epub+zip")
+                zf.writestr("META-INF/container.xml", '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>')
+                zf.writestr("content.opf", '<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Bud</dc:title></metadata><manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/><item id="s1" href="s1.xhtml" media-type="application/xhtml+xml"/><item id="s2" href="s2.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="s1"/><itemref idref="s2"/></spine></package>')
+                zf.writestr("nav.xhtml", '<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body><nav epub:type="toc"><ol><li><a href="s1.xhtml#a">A</a></li><li><a href="s1.xhtml#b">B</a></li><li><a href="s2.xhtml">S2</a></li></ol></nav></body></html>')
+                zf.writestr("s1.xhtml", big_body_html)
+                zf.writestr("s2.xhtml", "<html><body><p>Next.</p></body></html>")
+            with patch.object(docs_mod, "_EPUB_TOTAL_MAX_BYTES", 1200):
+                meta_info = docs_mod.read_epub(ep_big)
+                self.assertEqual(meta_info["title"], "Bud")
                 with self.assertRaises(SummarizerError):
-                    extract_epub_chapter(ep, chapter=1)
+                    extract_epub_chapter(ep_big, chapter=1)
 
     def test_round8_chapter_failure_preserves_verified_archive(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
@@ -1832,3 +1843,87 @@ class RegressionsTest(unittest.TestCase):
                 note = gdir / fname
                 note.write_text("# T\n\n" + body)
                 adapt_for_gist(note, gdir)
+
+    def test_round9_security_and_url_boundary_regressions(self) -> None:
+        import time
+
+        self.assertNotIn(
+            "SECRET",
+            sanitize_public_url("https://e.com/a?repo=git+https://ghp_SECRET@github.com/a") or "",
+        )
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw).resolve()
+            gdir = tmp / "gist-r9"
+            gdir.mkdir()
+
+            secret_cases = [
+                ("pip_git.md", "SECRET", "pip install git+https://ghp_SECRET@github.com/a/b.git\n"),
+                ("sentry.md", "SECRET", "sentry+https://SECRET@h/1\n"),
+                ("feed_u.md", "SECRET", "feed://SECRET@h/x\n"),
+                ("rtmp_u.md", "SECRET", "rtmp://SECRET@h/live\n"),
+                ("redis_u.md", "SECRET", "redis://SECRET@h/0\n"),
+                ("ssh_tok.md", "SECRET", "ssh://ghp_SECRET@github.com/a\n"),
+                ("www_frag.md", "EXAMPLE", "www.example.com#access_token=EXAMPLE\n"),
+                ("app_frag.md", "SECRET", "app.e.com#access_token=SECRET\n"),
+                ("app_hash_q.md", "SECRET", "app.e.com#/cb?token=SECRET\n"),
+                ("idx_hash_q.md", "SECRET", "index.html#/cb?token=SECRET\n"),
+                ("semi_jsess.md", "SECRET", "e.com;jsessionid=SECRET\n"),
+                ("semi_then_q.md", "SECRET", "e.com;v=1?token=SECRET\n"),
+                ("multi_sep.md", "SECRET", "foo;e.com/cb?token=SECRET\n"),
+                ("cb_rel.md", "SECRET", "cb/a?token=SECRET\n"),
+                ("unq_q.md", "SECRET", "<a href=cb?token=SECRET>x</a>\n"),
+                ("unq_hash.md", "SECRET", "<a href=cb#access_token=SECRET>x</a>\n"),
+                ("bq_ref.md", "SECRET", "> [a]: cb?token=SECRET\n"),
+                ("ang_ref.md", "SECRET", "[a]: <cb x?token=SECRET>\n"),
+                ("nl_ref.md", "SECRET", "[a]:\n  cb?token=SECRET\n"),
+                ("proxy_t.md", "SECRET", "https://e.com/a?proxyticket=SECRET\n"),
+                ("login_t.md", "SECRET", "https://e.com/a?loginticket=SECRET\n"),
+                ("ba_md_sec.md", "SECRET", "[page](https://example.com/a?basic-auth=SECRET)\n"),
+                ("ba_ang_sec.md", "SECRET", "<https://example.com/a?basic-auth=SECRET>\n"),
+                ("ba_dot_sec.md", "SECRET", "See https://example.com/a?basic-auth=SECRET.\n"),
+                ("ba_par_sec.md", "secret", "https://example.com/a?basic-auth=on(secret)\n"),
+            ]
+            for fname, secret_val, body in secret_cases:
+                note = gdir / fname
+                note.write_text("# T\n\n" + body)
+                with self.assertRaises((SummarizerError, ValueError), msg=fname) as ctx:
+                    adapt_for_gist(note, gdir)
+                self.assertNotIn(secret_val, str(ctx.exception), fname)
+
+            ok_cases = [
+                ("rw_semi.md", "# T\n\nRead/write;key=5\n"),
+                ("and_or_q.md", "# T\n\nand/or?key=5\n"),
+                ("time_semi.md", "# T\n\n12:30;key=9\n"),
+                ("math_semi.md", "# T\n\n$P(x/y;\\theta_{key}=5)$\n"),
+                ("yaml_semi.md", "# T\n\nconfig.yaml;token=5\n"),
+                ("os_semi.md", "# T\n\nos.environ;key=5\n"),
+                ("jira_t.md", "# T\n\nhttps://e.com/a?jira_ticket=123\n"),
+                ("ssh_git.md", "# T\n\nssh://git@github.com/a/b.git\n"),
+                ("git_ssh.md", "# T\n\ngit+ssh://git@github.com/a/b.git\n"),
+                ("sftp_anon.md", "# T\n\nsftp://anonymous@host/x\n"),
+                ("ba_bare.md", "# T\n\nhttps://example.com/a?basic-auth=on\n"),
+                ("ba_md.md", "# T\n\n[page](https://example.com/a?basic-auth=on)\n"),
+                ("ba_md_same.md", "# T\n\n[https://example.com/a?basic-auth=on](https://example.com/a?basic-auth=on)\n"),
+                ("ba_ang.md", "# T\n\n<https://example.com/a?basic-auth=on>\n"),
+                ("ba_dot.md", "# T\n\nSee https://example.com/a?basic-auth=on.\n"),
+                ("ba_fm_only.md", "---\nsource: https://example.com/a?basic-auth=on\n---\n\n# T\n\nBody.\n"),
+                ("ba_fm_date.md", "---\nsource: https://example.com/a?basic-auth=on\ndate: 2026-01-01\n---\n\n# T\n\nBody.\n"),
+                ("ba_fm_title.md", "---\nsource: https://example.com/a?basic-auth=on\nsource_title: Example\ndate: 2026-01-01\n---\n\n# T\n\nBody.\n"),
+            ]
+            for fname, content in ok_cases:
+                note = gdir / fname
+                note.write_text(content)
+                adapt_for_gist(note, gdir)
+
+            # Performance stress checks (< 0.3s each).
+            for label, payload in (
+                ("data_uri_digits", "data:image/png;base64," + ("0" * 10000) + "abc=="),
+                ("angle_slashes", "<http:" + ("/" * 100000)),
+                ("rep_semi", "e.com;" * 20000),
+                ("rep_q", "e.com?" * 20000),
+            ):
+                p = gdir / f"perf9_{label}.md"
+                p.write_text("# T\n\n" + payload + "\n")
+                t0 = time.monotonic()
+                adapt_for_gist(p, gdir)
+                self.assertLess(time.monotonic() - t0, 0.3, label)
