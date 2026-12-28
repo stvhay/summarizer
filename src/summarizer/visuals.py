@@ -168,9 +168,10 @@ def build_montage(
     _clear_glob(out_dir, "montage-*.jpg")
     tiles_dir.mkdir(parents=True, exist_ok=True)
 
+    sample_end = t_end - 0.25 if (t_end - t_start) > 0.5 else t_end
     times: list[float] = []
     t = t_start
-    while t < t_end:
+    while t < sample_end:
         times.append(t)
         t += interval
     if not times:

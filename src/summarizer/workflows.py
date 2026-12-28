@@ -810,16 +810,15 @@ def scaffold_item(directory: Path) -> dict:
         if synth.exists():
             return {"status": "ok", "already_exists": True, "path": str(synth)}
         sources = item.data.get("sources", [])
+        props = {
+            "title": item.data["title"],
+            "type": "dossier",
+            "compiled": dt_date.today().isoformat(),
+            "sources": [s.get("title") or s["id"] for s in sources],
+            "tags": ["dossier"],
+        }
         lines = [
-            "---",
-            f'title: "{item.data["title"]}"',
-            "type: dossier",
-            f"compiled: {dt_date.today().isoformat()}",
-            "sources:",
-            *[f'  - "{(s.get("title") or s["id"]).replace(chr(34), chr(92) + chr(34))}"' for s in sources],
-            "tags:",
-            "  - dossier",
-            "---",
+            dump_frontmatter(props).rstrip("\n"),
             "",
             f"# {item.data['title']}",
             "",
@@ -993,20 +992,18 @@ def build_conference_index(directory: Path) -> dict:
         require(talks, "No talks registered; run `summarizer talks set` first")
         meta = item.data.get("metadata", {})
         src = item.primary_media_source() or {}
-        lines = ["---", f'title: "{item.data["title"]}"', "type: conference"]
-        if meta.get("event"):
-            lines.append(f'event: "{meta["event"]}"')
-        if meta.get("date"):
-            lines.append(f"date: {meta['date']}")
-        if src.get("source"):
-            lines.append(f'source: "{src["source"]}"')
-        if meta.get("duration") or src.get("duration"):
-            lines.append(f'duration: "{format_hms(float(meta.get("duration") or src.get("duration")))}"')
-        lines.extend([
-            f"talks: {len(talks)}",
-            "tags:",
-            "  - conference",
-            "---",
+        props = {
+            "title": item.data["title"],
+            "type": "conference",
+            "event": meta.get("event"),
+            "date": meta.get("date"),
+            "source": src.get("source"),
+            "duration": format_hms(float(meta.get("duration") or src.get("duration"))) if (meta.get("duration") or src.get("duration")) else None,
+            "talks": len(talks),
+            "tags": ["conference"],
+        }
+        lines = [
+            dump_frontmatter(props).rstrip("\n"),
             "",
             f"# {item.data['title']}",
             "",
@@ -1014,7 +1011,7 @@ def build_conference_index(directory: Path) -> dict:
             "|---|---|---|---|",
             *[f"| {t['number']} | `{t['start_hms']}–{t['end_hms']}` | [{t['title']}]({t['summary_file']}) | {t.get('speaker') or '—'} |" for t in talks],
             "",
-        ])
+        ]
         readme = item.directory / "README.md"
         atomic_write_text(readme, "\n".join(lines))
         item.record(readme)

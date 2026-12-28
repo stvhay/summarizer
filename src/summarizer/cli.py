@@ -308,3 +308,7 @@ def _dispatch(args: argparse.Namespace) -> dict:
         cfg = load_config()
         return models_status(cfg) if args.models_cmd == "status" else fetch_diarize_models(cfg, force=args.force)
     raise SummarizerError(f"Unknown command: {cmd}")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

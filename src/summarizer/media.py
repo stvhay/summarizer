@@ -117,6 +117,7 @@ def packet_hash(path: Path, index: int, *, timing: bool = True) -> str:
     import hashlib
 
     fields = "pts_time,dts_time,duration_time,data_hash" if timing else "data_hash"
+    field_count = 4 if timing else 1
     cmd = [
         "ffprobe", "-v", "error",
         "-select_streams", str(index),
@@ -131,7 +132,8 @@ def packet_hash(path: Path, index: int, *, timing: bool = True) -> str:
     assert proc.stdout is not None and proc.stderr is not None
     try:
         for line in proc.stdout:
-            digest.update(line)
+            cols = line.rstrip(b"\r\n").split(b",")[:field_count]
+            digest.update(b",".join(cols) + b"\n")
         stderr = proc.stderr.read()
         code = proc.wait()
     finally:
