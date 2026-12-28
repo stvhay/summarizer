@@ -2097,3 +2097,94 @@ class RegressionsTest(unittest.TestCase):
                 t0 = time.monotonic()
                 adapt_for_gist(p, gdir)
                 self.assertLess(time.monotonic() - t0, 0.3, label)
+
+    def test_round12_canonical_scanner_and_md_link_perf(self) -> None:
+        import time
+        from summarizer.frontmatter import MD_LINK_RE
+
+        # MD_LINK_RE preserves exact 3 capture groups (bang, label, target) and runs linearly.
+        self.assertEqual(
+            MD_LINK_RE.findall("See [doc](https://e.com/a) and ![img](fig.png)"),
+            [("", "doc", "https://e.com/a"), ("!", "img", "fig.png")],
+        )
+        t0 = time.monotonic()
+        self.assertEqual(MD_LINK_RE.findall("[a](//x " * 15000), [])
+        self.assertLess(time.monotonic() - t0, 0.05)
+
+        # sanitize_public_url on chained basic-auth in fragment and encoded nested query.
+        self.assertEqual(sanitize_public_url("https://e.com/a#x=1?basic-auth=on?SECRET"), "https://e.com/a")
+        self.assertEqual(
+            sanitize_public_url("https://e.com/a?u=https%3A%2F%2Fb.com%2F%3Fx%3D1%3Fbasic-auth%3Don%3FSECRET"),
+            "https://e.com/a",
+        )
+        self.assertEqual(sanitize_public_url("https://e.com/a?a=1?basic-auth=on?SECRET"), "https://e.com/a")
+
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw).resolve()
+            gdir = tmp / "gist-r12"
+            gdir.mkdir()
+
+            secret_cases = [
+                ("chain_ba_q.md", "SECRET", "e.com/a?a=1?basic-auth=on?SECRET\n"),
+                ("chain_ba_frag.md", "SECRET", "https://e.com/a#x=1?basic-auth=on?SECRET\n"),
+                ("chain_ba_enc.md", "SECRET", "https://e.com/a?u=https%3A%2F%2Fb.com%2F%3Fx%3D1%3Fbasic-auth%3Don%3FSECRET\n"),
+                ("db_semi_pwd.md", "SECRET", "db:5432;pwd=SECRET\n"),
+                ("db_semi_tok.md", "SECRET", "db:5432;token=SECRET\n"),
+                ("db_semi_key.md", "SECRET", "db:5432;key=SECRET\n"),
+                ("lh_odbc.md", "SECRET", "localhost:1433;Database=x;Uid=sa;Pwd=SECRET\n"),
+                ("mysql_odbc.md", "SECRET", "mysql:3306;user=x;pwd=SECRET\n"),
+                ("comma_db.md", "SECRET", "x,db:5432?password=SECRET\n"),
+                ("mid_open_hash.md", "SECRET", '[x](open\n\n[b](cb#token=SECRET "see [c](d)")\n'),
+                ("mid_open_semi.md", "SECRET", '[x](open\n\n[b](cb;token=SECRET "see [c](d)")\n'),
+                ("mid_open_pct.md", "SECRET", '[x](open\n\n[b](cb%3Ftoken=SECRET "see [c](d)")\n'),
+                ("mid_nested.md", "SECRET", "[a](x [b](cb#token=SECRET [c](d) ) )\n"),
+                ("ang_trail_cred.md", "SECRET", "x<https://ok.com>//u:SECRET@h/x\n"),
+                ("ang_trail_path.md", "SECRET", "see<https://ok.com>//h/x/token=SECRET\n"),
+                ("ang_ctx_hash.md", "SECRET", "e.com/cb?x=<https://ok.com>#token=SECRET\n"),
+                ("ang_ctx_semi.md", "SECRET", "e.com/cb?x=<https://ok.com>;token=SECRET\n"),
+                ("ref_7dig.md", "SECRET", "1234567. [a]: cb?token=SECRET\n"),
+                ("ref_list_bq.md", "SECRET", "- > > > [a]: cb?token=SECRET\n"),
+                ("ref_5dash.md", "SECRET", "- - - - - [a]: cb?token=SECRET\n"),
+                ("esc_rp_u.md", "SECRET", r"[a](https://u:pa\)SECRET@h/x)" + "\n"),
+                ("esc_rp_t.md", "SECRET", r"[a](https://ghp_a\)SECRET@h/x)" + "\n"),
+                ("raw_rp_u.md", "SECRET", "[a](https://u:pa)SECRET@h/x)\n"),
+                ("raw_rp_t.md", "SECRET", "[a](https://ghp_a)SECRET@h/x)\n"),
+            ]
+            for fname, secret_val, body in secret_cases:
+                note = gdir / fname
+                note.write_text("# T\n\n" + body)
+                with self.assertRaises((SummarizerError, ValueError), msg=fname) as ctx:
+                    adapt_for_gist(note, gdir)
+                self.assertNotIn(secret_val, str(ctx.exception), fname)
+
+            ok_cases = [
+                ("tbl_ba_1.md", "|[page](https://e.com/a?basic-auth=on)|text|\n"),
+                ("tbl_ba_2.md", "|[doc](https://example.com/a?basic-auth=on)|\n"),
+                ("emdash_ba.md", "[page](https://e.com/a?basic-auth=on)—see\n"),
+                ("adj_at_a.md", "[page](https://e.com/a?basic-auth=on)[@a](https://example.com)\n"),
+                ("adj_at_alice.md", "[doc](https://example.com/a?basic-auth=on)[@alice](https://example.org)\n"),
+                ("see_ang_ba.md", "See:<https://e.com/a?basic-auth=on>\n"),
+                ("tbl_ang_ba.md", "|<https://e.com/a?basic-auth=on>|text|\n"),
+                ("host_paren_mail.md", "[A](https://a.dev)(alice@a.dev)\n"),
+                ("host_comma_mail.md", "[A](https://a.dev),alice@x.dev\n"),
+                ("host_at_ver.md", "[d](https://ok.com)@v2\n"),
+                ("tbl_host_mail.md", "|[A](https://a.dev)|alice@x.dev|\n"),
+                ("john_semi.md", "John:16;key=5\n"),
+                ("line_semi.md", "line:12;key=5\n"),
+            ]
+            for fname, body in ok_cases:
+                note = gdir / fname
+                note.write_text("# T\n\n" + body)
+                adapt_for_gist(note, gdir)
+
+            # Linear performance (< 0.3s each).
+            for label, payload in (
+                ("q_pairs_30k", "https://e.com/a?" + "a=1?" * 30000),
+                ("md_nested_20k", "](" * 20000 + ")" * 20000),
+                ("q_160k", "https://e.com/a?" + "?" * 160000 + "=1"),
+            ):
+                p = gdir / f"perf12_{label}.md"
+                p.write_text("# T\n\n" + payload + "\n")
+                t0 = time.monotonic()
+                adapt_for_gist(p, gdir)
+                self.assertLess(time.monotonic() - t0, 0.3, label)

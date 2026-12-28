@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import date
 import re
 
-MD_LINK_RE = re.compile(r"(!?)\[([^\]]*)\]\(([^)\n]+)\)")
+MD_LINK_RE = re.compile(r"(!?)\[([^\[\]]*+)\]\(((?:[^)\n\]]++|\](?!\())++)\)")
 CODE_SPAN_SPLIT_RE = re.compile(r"(```.*?```|~~~.*?~~~|`[^`\n]+`)", re.DOTALL)
 
 PREFERRED_KEY_ORDER = [
