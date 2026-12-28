@@ -239,7 +239,7 @@ print(json.dumps([
         cmd = [sys.executable, "-P", "-c", script, *args]
     except ImportError:
         require(shutil.which("uv"), "sherpa-onnx not installed; install the [diarize] extra or ensure `uv` is available")
-        cmd = ["uv", "run", "--no-project", "--with", "sherpa-onnx>=1.10,<2", "python", "-P", "-c", script, *args]
+        cmd = ["uv", "--no-config", "run", "--no-project", "--python", ">=3.11", "--with", "sherpa-onnx>=1.10,<2", "python", "-P", "-c", script, *args]
     proc = subprocess.run(cmd, capture_output=True, text=True)
     require(proc.returncode == 0, f"sherpa-onnx diarization failed: {proc.stderr[-1500:]}")
     raw = json.loads(proc.stdout)

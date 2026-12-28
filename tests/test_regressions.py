@@ -23,13 +23,13 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from summarizer.config import load_config, set_config_value
-from summarizer.core import SummarizerError, fetch_url, sanitize_public_url
-from summarizer.docs import extract_epub_chapter, extract_recipe_html, pdf_detect_toc
+from summarizer.core import SummarizerError, _is_public_ip, fetch_url, sanitize_public_url
+from summarizer.docs import _slice_xhtml_fragment, extract_epub_chapter, extract_recipe_html, pdf_detect_toc
 from summarizer.frontmatter import dump_frontmatter, parse_markdown
 from summarizer.gist import adapt_for_gist
 from summarizer.manifest import Item, clean_item
 from summarizer.media import embed_chapters, ffprobe_info, packet_hash
-from summarizer.subtitles import Cue, dedupe_rolling_cues, parse_podcast_json
+from summarizer.subtitles import Cue, dedupe_rolling_cues, detect_diarization, parse_podcast_json, parse_srt
 from summarizer.asr import DiarizeSegment, align_speakers
 
 
@@ -119,16 +119,41 @@ class RegressionsTest(unittest.TestCase):
             with self.assertRaises(SummarizerError):
                 adapt_for_gist(m3, sdir)
 
-            # Code-span example ignored safely
+            # Code-span signed URL MUST still be blocked!
             m4 = sdir / "m4.md"
-            m4.write_text("# T\n\nExample: `[x](https://example.com/?token=abc)` and `![y](../outside.png)`.\n")
-            rendered, imgs, _ = adapt_for_gist(m4, sdir)
+            m4.write_text("# T\n\nExample: `[x](https://example.com/?token=abc)`.\n")
+            with self.assertRaises(SummarizerError):
+                adapt_for_gist(m4, sdir)
+
+            # Bare signed URL, autolink, fragment token, and hidden dotfile blocked
+            for fname, body in (
+                ("bare.md", "# T\n\nhttps://example.com/a?X-Amz-Signature=deadbeef\n"),
+                ("auto.md", "# T\n\n<https://example.com/a?authkey=xyz>\n"),
+                ("frag.md", "# T\n\nhttps://example.com/a#access_token=abc\n"),
+            ):
+                p = sdir / fname
+                p.write_text(body)
+                with self.assertRaises(SummarizerError):
+                    adapt_for_gist(p, sdir)
+
+            hdir = tmp / "gist-hidden"
+            hdir.mkdir()
+            (hdir / ".private.md").write_text("# Secret\n")
+            (hdir / "clean.md").write_text("# Clean\n\nSafe body.\n")
+            dry = run_cli("publish", "gist", hdir, "--dry-run")
+            self.assertIn("# Clean", dry["preview_head"])
+
+            # Code-span non-secret path example ignored safely
+            m5 = sdir / "m5.md"
+            m5.write_text("# T\n\nExample: `![y](../outside.png)`.\n")
+            rendered, imgs, _ = adapt_for_gist(m5, sdir)
             self.assertEqual(imgs, [])
             self.assertIn("# T", rendered)
 
-            # Public URL sanitization strips tokens
-            self.assertEqual(sanitize_public_url("https://user:pw@example.com/ep?auth=SECRET&page=2"), "https://example.com/ep?page=2")
+            # Public URL sanitization strips tokens, ;params, and secret fragments
+            self.assertEqual(sanitize_public_url("https://user:pw@example.com/ep?auth=SECRET&page=2#access_token=x"), "https://example.com/ep?page=2")
             self.assertIsNone(sanitize_public_url("/Users/me/private.pdf"))
+            self.assertFalse(_is_public_ip("fec0::1"))
 
     def test_ssrf_redirect_blocked_and_config_and_yaml_and_optimize_guards(self) -> None:
         class RedirectHandler(http.server.BaseHTTPRequestHandler):
@@ -333,7 +358,7 @@ class RegressionsTest(unittest.TestCase):
             toc = pdf_detect_toc(pdf)
             self.assertEqual([(c["index"], c["start_page"], c["end_page"]) for c in toc], [(1, 2, 3), (2, 4, 4)])
 
-            # EPUB fragment boundaries slice cleanly
+            # Check same-file + cross-spine fragment boundaries + linear-time slicer on 40KB of '<'
             ep = tmp / "frag.epub"
             with zipfile.ZipFile(ep, "w") as zf:
                 zf.writestr("mimetype", "application/epub+zip")
@@ -347,3 +372,129 @@ class RegressionsTest(unittest.TestCase):
             self.assertNotIn("Beta text", ch1["text"])
             self.assertIn("Beta text", ch2["text"])
             self.assertNotIn("Alpha text", ch2["text"])
+
+            import time
+            t0 = time.monotonic()
+            _slice_xhtml_fragment("<" * 40000, "a", "b")
+            self.assertLess(time.monotonic() - t0, 1.0)
+
+            ep2 = tmp / "cross.epub"
+            with zipfile.ZipFile(ep2, "w") as zf:
+                zf.writestr("mimetype", "application/epub+zip")
+                zf.writestr("META-INF/container.xml", '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>')
+                zf.writestr("content.opf", '<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Cross</dc:title></metadata><manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/><item id="s1" href="s1.xhtml" media-type="application/xhtml+xml"/><item id="s2" href="s2.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="s1"/><itemref idref="s2"/></spine></package>')
+                zf.writestr("nav.xhtml", '<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body><nav epub:type="toc"><ol><li><a href="s1.xhtml">Ch1</a></li><li><a href="s2.xhtml#ch2">Ch2</a></li></ol></nav></body></html>')
+                zf.writestr("s1.xhtml", '<html><body><p>Start of Ch1.</p></body></html>')
+                zf.writestr("s2.xhtml", '<html><body><p>Tail of Ch1.</p><h1 id="ch2">Ch2</h1><p>Start of Ch2.</p></body></html>')
+            x1 = extract_epub_chapter(ep2, chapter=1)
+            self.assertIn("Start of Ch1", x1["text"])
+            self.assertIn("Tail of Ch1", x1["text"])
+            self.assertNotIn("Start of Ch2", x1["text"])
+
+            # Speaker regex must NOT treat prose colons as speakers!
+            prose = parse_srt("1\n00:00:00,000 --> 00:00:01,000\nHere is why: We can.\n\n2\n00:00:02,000 --> 00:00:03,000\nThink about it: Why?\n")
+            self.assertFalse(detect_diarization(prose)[0])
+
+    def test_round2_obsidian_case_rename_dossier_pdfs_rss_audio_first_and_reuse(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw).resolve()
+            ws = tmp / "local"
+            env = {"SUMMARIZER_CONFIG": str(tmp / "cfg.toml"), "SUMMARIZER_ALLOW_PRIVATE_NET": "1"}
+
+            # 1. Obsidian vault under parent named 'Bases' + case-only rename safety
+            vault = tmp / "Bases" / "vault"
+            (vault / "Videos").mkdir(parents=True)
+            hw = vault / "Videos" / "Fixture.md"
+            hw.write_text("# Handwritten\n\nKeep me!\n")
+            sdir = ws / "summaries" / "nasa-talk"
+            sdir.mkdir(parents=True)
+            note = sdir / "n.md"
+            note.write_text("---\ntitle: \"Nasa\"\ntype: video\n---\n\n# Nasa\n")
+            p1 = Path(run_cli("publish", "obsidian", sdir, "--vault", vault, env=env)["notes"][0])
+            note.write_text("---\ntitle: \"NASA\"\ntype: video\n---\n\n# NASA\n")
+            p2 = Path(run_cli("publish", "obsidian", sdir, "--vault", vault, env=env)["notes"][0])
+            self.assertTrue(p2.is_file())
+            self.assertTrue(hw.is_file())
+            # Also confirm handwritten note wasn't overwritten by matching title
+            fdir = ws / "summaries" / "fixture-new"
+            fdir.mkdir(parents=True)
+            (fdir / "f.md").write_text("---\ntitle: \"Fixture\"\ntype: video\n---\n\n# Fixture\n")
+            run_cli("publish", "obsidian", fdir, "--vault", vault, env=env)
+            self.assertIn("Keep me!", hw.read_text())
+
+            # 2. Two distinct report.pdf files added to dossier with --copy-source keep separate copies
+            d1_dir = tmp / "d1"; d1_dir.mkdir(); pdf1 = make_minimal_pdf(d1_dir / "report.pdf", ["PDF One"])
+            d2_dir = tmp / "d2"; d2_dir.mkdir(); pdf2 = make_minimal_pdf(d2_dir / "report.pdf", ["PDF Two"])
+            dos = Path(run_cli("ingest", "--workspace", ws, "--kind", "dossier", "--slug", "two-pdfs", env=env)["directory"])
+            a1 = run_cli("add", dos, pdf1, "--copy-source", "--label", "First", env=env)["source"]
+            a2 = run_cli("add", dos, pdf2, "--copy-source", "--label", "Second", env=env)["source"]
+            self.assertNotEqual(a1["copied_path"], a2["copied_path"])
+            self.assertIn("PDF One", (dos / a1["content"]).read_text())
+            self.assertIn("PDF Two", (dos / a2["content"]).read_text())
+
+            # 3. Inspect RSS feed whose episode 0 lacks an enclosure + add ep 1 after ep 0 + private path token never leaks
+            site = tmp / "pf"; site.mkdir()
+            make_audio(site / "e0.mp3", duration=2.0)
+            make_audio(site / "e1.mp3", duration=2.0)
+            (site / "t.srt").write_text("1\n00:00:00,000 --> 00:00:01,500\nAlice: Hi.\n\n2\n00:00:01,600 --> 00:00:01,900\nBob: Hello.\n")
+            with LocalServer(site) as srv:
+                (site / "feed_no_enc.xml").write_text(
+                    '<?xml version="1.0"?><rss version="2.0"><channel><title>P</title>'
+                    '<item><title>Notice</title><guid>n0</guid></item>'
+                    f'<item><title>Ep1</title><guid>e1</guid><enclosure url="{srv.url}/e1.mp3" type="audio/mpeg"/></item>'
+                    "</channel></rss>"
+                )
+                ins = run_cli("inspect", f"{srv.url}/feed_no_enc.xml", env=env)
+                self.assertEqual(ins["total_episodes"], 2)
+
+                secret_feed = f"{srv.url}/private/PATHSECRET.rss"
+                (site / "private").mkdir()
+                (site / "private" / "PATHSECRET.rss").write_text(
+                    '<?xml version="1.0"?><rss version="2.0" xmlns:podcast="https://podcastindex.org/namespace/1.0"><channel><title>Priv</title>'
+                    f'<item><title>E0</title><enclosure url="{srv.url}/e0.mp3?token=ENCSECRET" type="audio/mpeg"/>'
+                    f'<podcast:transcript url="{srv.url}/t.srt" type="application/srt"/></item>'
+                    f'<item><title>E1</title><guid>ep-one</guid><enclosure url="{srv.url}/e1.mp3" type="audio/mpeg"/>'
+                    f'<podcast:transcript url="{srv.url}/t.srt" type="application/srt"/></item>'
+                    "</channel></rss>"
+                )
+                r0 = run_cli("add", dos, secret_feed, "--episode", "0", env=env)
+                r1 = run_cli("add", dos, secret_feed, "--episode", "1", env=env)
+                self.assertNotEqual(r0["source"]["id"], r1["source"]["id"])
+                mf_text = (dos / "manifest.json").read_text()
+                self.assertNotIn("PATHSECRET", mf_text)
+                self.assertNotIn("ENCSECRET", mf_text)
+
+            # 4. Audio-first local video + reuse-transcript preserves speaker labels when diarization unavailable
+            af = tmp / "audio_first.mkv"
+            run_tool(
+                "ffmpeg", "-v", "error", "-nostdin", "-y",
+                "-f", "lavfi", "-i", "color=c=red:size=128x96:rate=10:d=2",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=16000:d=2",
+                "-map", "1:a", "-map", "0:v", "-c:a", "pcm_s16le", "-c:v", "ffv1", af,
+            )
+            af_res = run_cli("ingest", af, "--workspace", ws, "--slug", "audio-first-vid", "--subtitles", site / "t.srt", env=env)
+            af_dir = Path(af_res["directory"])
+            self.assertEqual(run_cli("check", af_dir, "--deep", env=env)["status"], "ok")
+            reused = run_cli("transcribe", af_dir, "--reuse-transcript", "--diarize", "auto", env=env)
+            self.assertEqual(reused["source"]["speakers"], ["Alice", "Bob"])
+
+            # 5. `visuals optimize` accepts spaces in auto-derived input filename without --names
+            spaced = make_image(tmp / "Slide 1.png", color="green", size="20x20")
+            opt = run_cli("visuals", "optimize", spaced, "--out", tmp / "opt-out", env=env)
+            self.assertTrue(Path(opt["images"][0]).is_file())
+
+            # 6. `check --deep` catches missing recorded stream index
+            mf_path = af_dir / "manifest.json"
+            mf = json.loads(mf_path.read_text())
+            mf["sources"][0]["packet_hashes"]["99"] = "deadbeef"
+            mf_path.write_text(json.dumps(mf))
+            run_cli("check", af_dir, "--deep", ok=False, env=env)
+
+            # 7. Resumed web recipe ingest preserves edited recipe.draft.md
+            html_file = tmp / "r.html"
+            html_file.write_text('<script type="application/ld+json">{"@type":"Recipe","name":"Soup","recipeIngredient":["water"]}</script>')
+            rr = run_cli("ingest", html_file, "--workspace", ws, "--kind", "recipe", "--slug", "keep-draft", env=env)
+            draft = Path(rr["draft"])
+            draft.write_text(draft.read_text() + "\nCUSTOM EDIT\n")
+            run_cli("ingest", html_file, "--workspace", ws, "--kind", "recipe", "--slug", "keep-draft", env=env)
+            self.assertIn("CUSTOM EDIT", draft.read_text())

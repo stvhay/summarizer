@@ -13,6 +13,7 @@ from urllib.parse import unquote
 from .core import (
     atomic_write_text,
     contained_path,
+    find_secret_urls,
     format_date,
     format_duration,
     is_http_url,
@@ -45,7 +46,7 @@ def _validate_note_path(source_dir: Path, md_path: Path) -> Path:
     require(rel.is_relative_to(source_dir), f"Markdown file must reside inside summary directory: {md_path}")
     contained = contained_path(source_dir, rel.relative_to(source_dir))
     parts = contained.relative_to(source_dir).parts
-    require(not any(p in _EXCLUDED_DIRS or p.startswith(".") for p in parts[:-1]), f"Refused internal file for Gist publish: {md_path}")
+    require(not any(p in _EXCLUDED_DIRS or p.startswith(".") for p in parts), f"Refused internal/hidden file for Gist publish: {md_path}")
     require(contained.suffix.lower() == ".md", f"Only Markdown notes can be published to Gist: {contained.name}")
     require(
         contained.name not in _EXCLUDED_NAMES
@@ -63,7 +64,7 @@ def _select_markdown(source_dir: Path, md_file: Path | None) -> Path:
         return _validate_note_path(source_dir, candidate)
     candidates = [
         p for p in sorted(source_dir.glob("*.md"))
-        if p.name not in _EXCLUDED_NAMES and not p.name.endswith((".review.md", ".draft.md"))
+        if not p.name.startswith(".") and p.name not in _EXCLUDED_NAMES and not p.name.endswith((".review.md", ".draft.md"))
     ]
     require(candidates, f"No publishable Markdown file found in {source_dir}")
     for preferred in ("synthesis.md", "source-synthesis.md", "README.md"):
@@ -144,7 +145,12 @@ def adapt_for_gist(md_path: Path, source_dir: Path) -> tuple[str, list[Path], st
             header_lines.extend([*meta_block, "", "---", ""])
     rendered = "\n".join(header_lines) + body_clean
 
-    # Validate every non-code-span link strictly against containment, image-only policy, and signed URLs.
+    # Whole-text scan catches bare URLs, autolinks, reference definitions, HTML attrs, headers, and code spans.
+    leaked = find_secret_urls(rendered)
+    if leaked:
+        require(False, f"Refusing to publish signed or credentialed URL to Gist: {leaked[0]}")
+
+    # Validate non-code-span local links strictly against containment and image-only policy.
     images: list[Path] = []
     seen_names: set[str] = set()
     note_rel_dir = note_path.parent.relative_to(src_dir)

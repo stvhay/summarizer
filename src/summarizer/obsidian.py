@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import unicodedata
 from urllib.parse import unquote
 
 from .core import (
@@ -167,27 +168,42 @@ def _load_safe_meta(source_dir: Path) -> dict:
     return out
 
 
+def _norm_rel(path: Path, vault: Path) -> str:
+    return unicodedata.normalize("NFC", path.relative_to(vault).as_posix()).lower()
+
+
+def _read_disk_owner(path: Path) -> str | None:
+    if not path.is_file():
+        return None
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except OSError:
+        return None
+    if text.startswith("---\n"):
+        props, _ = parse_markdown(text)
+        key = props.get("source_slug")
+        if isinstance(key, str) and key:
+            return key
+    return None
+
+
 def _build_vault_ownership(vault: Path) -> tuple[dict[str, Path], dict[str, str | None]]:
-    """Map source_slug -> Path and lower-cased vault-relative path -> owner source_slug (or None)."""
+    """Map source_slug -> Path and NFC lower-cased vault-relative path -> owner source_slug (or None)."""
     by_slug: dict[str, Path] = {}
     owner_by_rel: dict[str, str | None] = {}
     if not vault.exists():
         return by_slug, owner_by_rel
-    for md in vault.rglob("*.md"):
-        if any(part in (".obsidian", "Attachments", "Bases") for part in md.parts):
+    for md in vault.rglob("*"):
+        if not md.is_file() or md.suffix.lower() != ".md":
             continue
-        rel_lower = md.relative_to(vault).as_posix().lower()
-        owner: str | None = None
-        try:
-            text = md.read_text(encoding="utf-8-sig")
-            if text.startswith("---\n"):
-                props, _ = parse_markdown(text)
-                key = props.get("source_slug")
-                if isinstance(key, str) and key:
-                    owner = key
-                    by_slug[key] = md
-        except OSError:
-            pass
+        rel_parts = md.relative_to(vault).parts
+        if any(part in (".obsidian", "Attachments", "Bases") for part in rel_parts):
+            continue
+        safe_md = safe_path(md)
+        rel_lower = _norm_rel(safe_md, vault)
+        owner = _read_disk_owner(safe_md)
+        if owner is not None:
+            by_slug[owner] = safe_md
         owner_by_rel[rel_lower] = owner
     return by_slug, owner_by_rel
 
@@ -195,6 +211,18 @@ def _build_vault_ownership(vault: Path) -> tuple[dict[str, Path], dict[str, str 
 def _sanitize_embed_alt(alt: str) -> str:
     clean = re.sub(r"\s+", " ", re.sub(r"[\[\]|\\\n\r]+", " ", alt)).strip()
     return "" if (clean.isdigit() or re.fullmatch(r"\d+x\d+", clean)) else clean
+
+
+def _path_is_available(path: Path, source_slug: str, vault: Path, owner_by_rel: dict[str, str | None], batch_used: set[str]) -> bool:
+    safe_dest = safe_path(path)
+    rel_lower = _norm_rel(safe_dest, vault)
+    if rel_lower in batch_used:
+        return False
+    if safe_dest.exists():
+        return _read_disk_owner(safe_dest) == source_slug
+    if rel_lower in owner_by_rel:
+        return owner_by_rel[rel_lower] == source_slug
+    return True
 
 
 def _resolve_dest_path(
@@ -209,18 +237,14 @@ def _resolve_dest_path(
     candidates = [stem, f"{stem} ({safe_filename(source_slug.replace('/', '-'), 48)})"]
     for cand in candidates:
         path = dest_dir / f"{cand}.md"
-        rel_lower = path.relative_to(vault).as_posix().lower()
-        existing_owner = owner_by_rel.get(rel_lower)
-        if rel_lower not in batch_used and (existing_owner is None and rel_lower not in owner_by_rel or existing_owner == source_slug):
-            batch_used.add(rel_lower)
+        if _path_is_available(path, source_slug, vault, owner_by_rel, batch_used):
+            batch_used.add(_norm_rel(safe_path(path), vault))
             return path
     counter = 2
     while True:
         path = dest_dir / f"{stem} ({safe_filename(source_slug.replace('/', '-'), 40)}-{counter}).md"
-        rel_lower = path.relative_to(vault).as_posix().lower()
-        existing_owner = owner_by_rel.get(rel_lower)
-        if rel_lower not in batch_used and (rel_lower not in owner_by_rel or existing_owner == source_slug):
-            batch_used.add(rel_lower)
+        if _path_is_available(path, source_slug, vault, owner_by_rel, batch_used):
+            batch_used.add(_norm_rel(safe_path(path), vault))
             return path
         counter += 1
 
@@ -370,12 +394,14 @@ def publish_summary(
             old = existing_index.get(source_slug)
             # Write replacement atomically BEFORE removing any renamed predecessor.
             atomic_write_text(dest_path, dump_frontmatter(merged) + "\n" + rewritten.lstrip("\n"))
-            new_rel_lower = dest_path.relative_to(vault).as_posix().lower()
+            new_rel_lower = _norm_rel(dest_path, vault)
             owner_by_rel[new_rel_lower] = source_slug
             existing_index[source_slug] = dest_path
             if old and old != dest_path and old.is_file():
-                old_rel_lower = old.relative_to(vault).as_posix().lower()
-                if owner_by_rel.get(old_rel_lower) == source_slug:
+                # Never unlink on case-only rename where old & dest_path are the same APFS inode.
+                same_inode = dest_path.exists() and os.path.samefile(old, dest_path)
+                old_rel_lower = _norm_rel(old, vault)
+                if not same_inode and _read_disk_owner(old) == source_slug:
                     old.unlink()
                     owner_by_rel.pop(old_rel_lower, None)
         published_notes.append(str(dest_path))

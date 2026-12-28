@@ -157,12 +157,20 @@ def check_item(directory: Path, *, deep: bool = False) -> dict:
                     if actual != expected:
                         errors.append(f"Embedded subtitles differ from {src['subtitles']} in {archive.name}")
                 if deep:
-                    recorded_hashes = src.get("packet_hashes") or {}
-                    for stream in info.get("streams", []):
-                        idx_str = str(stream["index"])
-                        digest = packet_hash(archive, int(stream["index"]), timing=True)
-                        if idx_str in recorded_hashes and recorded_hashes[idx_str] != digest:
-                            errors.append(f"Packet hash mismatch for stream {idx_str} in {archive.name}")
+                    recorded_hashes = src.get("packet_hashes")
+                    current_hashes = {
+                        str(stream["index"]): packet_hash(archive, int(stream["index"]), timing=True)
+                        for stream in info.get("streams", [])
+                    }
+                    if recorded_hashes is not None:
+                        if set(recorded_hashes.keys()) != set(current_hashes.keys()):
+                            errors.append(
+                                f"Stream set mismatch in {archive.name}: recorded {sorted(recorded_hashes.keys())}, found {sorted(current_hashes.keys())}"
+                            )
+                        else:
+                            for idx_str, digest in current_hashes.items():
+                                if recorded_hashes[idx_str] != digest:
+                                    errors.append(f"Packet hash mismatch for stream {idx_str} in {archive.name}")
     else:
         for mkv in sorted(d.glob("*.mkv")):
             info = verify_archive(mkv)

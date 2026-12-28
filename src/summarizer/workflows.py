@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import csv
 from datetime import date as dt_date, datetime, timezone
 import json
@@ -30,6 +31,7 @@ from .core import (
     safe_path,
     sanitize_public_url,
     sha256_file,
+    sha256_text,
     slugify,
     sniff_url,
     validate_id,
@@ -64,30 +66,41 @@ def _is_feed_url_or_path(source: str) -> bool:
     return p.is_file() and p.suffix.lower() in (".xml", ".rss", ".atom")
 
 
-def _resolve_podcast_source(source: str, episode: str) -> tuple[dict | None, dict | None]:
-    """Resolve RSS/Atom feed URL or local XML into `(feed_info, feed_episode)` when applicable."""
+def _parse_feed_source(source: str) -> dict | None:
+    """Parse RSS/Atom feed URL or local XML without requiring any episode to have an enclosure."""
     if _is_feed_url_or_path(source):
         raw = fetch_url(source)[0] if is_http_url(source) else safe_path(source).read_bytes()
-        feed_info = parse_feed(raw, source_url=source)
-        feed_ep = pick_episode(feed_info["episodes"], episode)
-        require(feed_ep["audio_url"], f"Episode '{feed_ep['title']}' lacks an audio enclosure URL")
-        return feed_info, feed_ep
-    if is_http_url(source) and not urlparse(source).path.lower().endswith(tuple(AUDIO_EXTS)) and not host_matches(source):
+        return parse_feed(raw, source_url=source)
+    if is_http_url(source) and not urlparse(source).path.lower().endswith(tuple(AUDIO_EXTS | VIDEO_EXTS)) and not host_matches(source):
         head, ctype = sniff_url(source)
         if "xml" in ctype.lower() or "rss" in ctype.lower() or looks_like_feed(head):
-            raw = fetch_url(source)[0]
-            feed_info = parse_feed(raw, source_url=source)
-            feed_ep = pick_episode(feed_info["episodes"], episode)
-            require(feed_ep["audio_url"], f"Episode '{feed_ep['title']}' lacks an audio enclosure URL")
-            return feed_info, feed_ep
-    return None, None
+            return parse_feed(fetch_url(source)[0], source_url=source)
+    return None
 
 
-def _materialize_document(source: str, item: Item, *, default_name: str, copy_source: bool) -> tuple[Path, bool, str]:
+def _resolve_podcast_source(source: str, episode: str) -> tuple[dict | None, dict | None]:
+    """Resolve RSS/Atom feed URL or local XML into `(feed_info, feed_episode)` when applicable."""
+    feed_info = _parse_feed_source(source)
+    if feed_info is None:
+        return None, None
+    feed_ep = pick_episode(feed_info["episodes"], episode)
+    require(feed_ep["audio_url"], f"Episode '{feed_ep['title']}' lacks an audio enclosure URL")
+    return feed_info, feed_ep
+
+
+def _materialize_document(
+    source: str,
+    item: Item,
+    *,
+    default_name: str,
+    copy_source: bool,
+    dest_dir: Path | None = None,
+) -> tuple[Path, bool, str]:
     """Return `(local_path, copied_into_item, sha256)` for local or remote PDF/EPUB sources."""
+    target_dir = dest_dir if dest_dir is not None else (item.directory / "sources")
     if is_http_url(source):
         name = Path(urlparse(source).path).name or default_name
-        dest = (item.directory / "sources" / name) if copy_source else (item.ensure_work_dir() / name)
+        dest = (target_dir / name) if copy_source else (item.ensure_work_dir() / name)
         download_url(source, dest)
         if copy_source:
             item.record(dest)
@@ -96,8 +109,8 @@ def _materialize_document(source: str, item: Item, *, default_name: str, copy_so
     require(local.is_file(), f"Document file not found: {local}")
     digest = sha256_file(local)
     if copy_source:
-        dest = item.directory / "sources" / local.name
-        dest.parent.mkdir(parents=True, exist_ok=True)
+        target_dir.mkdir(parents=True, exist_ok=True)
+        dest = target_dir / local.name
         shutil.copy2(local, dest)
         item.record(dest)
         return dest, True, digest
@@ -143,7 +156,7 @@ def detect_kind(sources: list[str], *, explicit: str = "auto") -> str:
 
 def inspect_source(source: str, config: Config, *, limit: int = 15) -> dict:
     """Read-only inspection of RSS/Atom feeds, PDFs, EPUBs, or media files/URLs."""
-    feed_info, _ = _resolve_podcast_source(source, "0") if (_is_feed_url_or_path(source) or is_http_url(source) and not host_matches(source) and not urlparse(source).path.lower().endswith(tuple(AUDIO_EXTS | VIDEO_EXTS))) else (None, None)
+    feed_info = _parse_feed_source(source) if (_is_feed_url_or_path(source) or (is_http_url(source) and not host_matches(source) and not urlparse(source).path.lower().endswith(tuple(AUDIO_EXTS | VIDEO_EXTS)))) else None
     if feed_info is not None:
         return {
             "status": "ok",
@@ -327,7 +340,8 @@ def _ingest_recipe(
         item.data["metadata"] = meta
         item.data["title"] = meta["title"]
         item.upsert_source({"id": "web-recipe", "kind": "web", "source": public_src or src, "title": meta["title"], "content": item.rel(raw_html), "sha256": sha256_file(raw_html), "ready": True})
-        atomic_write_text(draft, _render_recipe_draft(meta, parsed, hero_rel=hero_rel))
+        if not draft.exists():
+            atomic_write_text(draft, _render_recipe_draft(meta, parsed, hero_rel=hero_rel))
         item.register_note(draft)
         item.data["ready"] = True
         item.save()
@@ -389,7 +403,8 @@ def _ingest_recipe(
     item.data["metadata"] = meta
     item.data["title"] = meta["title"]
     item.upsert_source(src_entry)
-    atomic_write_text(draft, _render_recipe_draft(meta, {"raw_text": raw_text, "tags": []}))
+    if not draft.exists():
+        atomic_write_text(draft, _render_recipe_draft(meta, {"raw_text": raw_text, "tags": []}))
     item.register_note(draft)
     item.data["ready"] = True
     item.save()
@@ -692,29 +707,53 @@ def add_source(
 ) -> dict:
     """Add a heterogeneous source (web, pdf, epub, markdown, video, podcast/RSS) to an existing item."""
     resolved_kind = _detect_add_kind(source, kind)
+    remote = is_http_url(source)
+    feed_info = feed_ep = None
+    episode_guid: str | None = None
+    src_sha256: str | None = None
+    source_digest = sha256_text(source, 32)
+    if resolved_kind == "podcast":
+        feed_info, feed_ep = _resolve_podcast_source(source, episode)
+        if feed_ep is not None:
+            raw_guid = str(feed_ep.get("guid") or "")
+            audio_url = feed_ep["audio_url"]
+            if raw_guid and raw_guid != audio_url and not is_http_url(raw_guid):
+                episode_guid = raw_guid
+            else:
+                episode_guid = "sha256:" + sha256_text(raw_guid or audio_url, 32)
+    if not remote and feed_ep is None:
+        local_p = safe_path(source)
+        require(local_p.is_file(), f"Source file not found: {local_p}")
+        src_sha256 = sha256_file(local_p)
+
     with Item.open(directory, readonly=False) as item:
-        existing_url = item.find_source(url_or_path=source)
-        if existing_url is not None and (source_id is None or existing_url.get("id") == source_id):
-            return {"status": "ok", "resumed": True, "directory": str(item.directory), "source": existing_url}
+        for prev in item.data.get("sources", []):
+            same = (
+                (episode_guid is not None and prev.get("episode_guid") == episode_guid)
+                or (src_sha256 is not None and (prev.get("source_sha256") == src_sha256 or prev.get("sha256") == src_sha256))
+                or (episode_guid is None and src_sha256 is None and prev.get("source_digest") == source_digest)
+            )
+            if same and (source_id is None or prev.get("id") == source_id):
+                return {"status": "ok", "resumed": True, "directory": str(item.directory), "source": prev}
 
         idx = len(item.data.get("sources", [])) + 1
-        stem = Path(urlparse(source).path or source).stem
+        stem = feed_ep["title"] if feed_ep is not None else Path(urlparse(source).path or source).stem
         src_id = validate_id(source_id or f"src-{idx:02d}-{slugify(label or stem, max_words=3)}")
-        # Refuse reusing an existing ID for a different source BEFORE creating directories or writing files.
         owner = item.find_source(source_id=src_id)
         if owner is not None:
-            require(owner.get("source") == source or owner.get("source") == sanitize_public_url(source), f"Source ID '{src_id}' already belongs to a different source")
+            same_owner = (
+                (episode_guid is not None and owner.get("episode_guid") == episode_guid)
+                or (src_sha256 is not None and (owner.get("source_sha256") == src_sha256 or owner.get("sha256") == src_sha256))
+                or (episode_guid is None and src_sha256 is None and owner.get("source_digest") == source_digest)
+            )
+            require(same_owner, f"Source ID '{src_id}' already belongs to a different source")
             return {"status": "ok", "resumed": True, "directory": str(item.directory), "source": owner}
 
         subdir = f"sources/{src_id}"
         src_dir = item.resolve(subdir)
         src_dir.mkdir(parents=True, exist_ok=True)
-        remote = is_http_url(source)
 
         if resolved_kind in ("video", "podcast"):
-            feed_info = feed_ep = None
-            if resolved_kind == "podcast":
-                feed_info, feed_ep = _resolve_podcast_source(source, episode)
             entry = acquire_media(
                 item, config, source=source, source_id=src_id, title=label,
                 audio_only=(resolved_kind == "podcast"), subtitles=subtitles,
@@ -735,24 +774,24 @@ def add_source(
             atomic_write_json(src_dir / "meta.json", meta)
             item.record(raw_html)
             item.record(content_md)
-            entry = {"id": src_id, "kind": "web", "source": public_source, "title": src_title, "author": parsed["author"], "date": parsed["date"], "content": item.rel(content_md), "sha256": meta["sha256"], "word_count": len(parsed["text"].split()), "ready": True}
+            entry = {"id": src_id, "kind": "web", "source": public_source, "source_digest": source_digest, "title": src_title, "author": parsed["author"], "date": parsed["date"], "content": item.rel(content_md), "sha256": meta["sha256"], "word_count": len(parsed["text"].split()), "ready": True}
         elif resolved_kind == "pdf":
-            pdf_path, copied, digest = _materialize_document(source, item, default_name=f"{src_id}.pdf", copy_source=True if remote else copy_source)
+            pdf_path, copied, digest = _materialize_document(source, item, default_name=f"{src_id}.pdf", copy_source=True if remote else copy_source, dest_dir=src_dir)
             info = pdf_info(pdf_path)
             text = pdf_extract_text(pdf_path)
             content_txt = src_dir / "content.txt"
             atomic_write_text(content_txt, text)
             item.record(content_txt)
-            entry = {"id": src_id, "kind": "pdf", "source": public_source, "title": label or info["title"] or pdf_path.stem, "author": info["author"], "pages": info["pages"], "content": item.rel(content_txt), "sha256": digest, "source_copied": copied, "word_count": len(text.split()), "ready": True}
+            entry = {"id": src_id, "kind": "pdf", "source": public_source if remote else Path(source).name, "source_digest": source_digest if remote else None, "source_sha256": digest, "title": label or info["title"] or pdf_path.stem, "author": info["author"], "pages": info["pages"], "content": item.rel(content_txt), "sha256": digest, "source_copied": copied, "copied_path": item.rel(pdf_path) if copied else None, "word_count": len(text.split()), "ready": True}
         elif resolved_kind == "epub":
-            ep_path, copied, digest = _materialize_document(source, item, default_name=f"{src_id}.epub", copy_source=True if remote else copy_source)
+            ep_path, copied, digest = _materialize_document(source, item, default_name=f"{src_id}.epub", copy_source=True if remote else copy_source, dest_dir=src_dir)
             ep = extract_epub_chapter(ep_path, chapter=chapter or 1, out_images_dir=src_dir / "images")
             content_txt = src_dir / "content.txt"
             atomic_write_text(content_txt, ep["text"])
             item.record(content_txt)
             for img in ep["images"]:
                 item.record(img)
-            entry = {"id": src_id, "kind": "epub", "source": public_source, "title": label or ep["chapter_title"], "book": ep["book"], "content": item.rel(content_txt), "sha256": digest, "source_copied": copied, "word_count": len(ep["text"].split()), "ready": True}
+            entry = {"id": src_id, "kind": "epub", "source": public_source if remote else Path(source).name, "source_digest": source_digest if remote else None, "source_sha256": digest, "title": label or ep["chapter_title"], "book": ep["book"], "content": item.rel(content_txt), "sha256": digest, "source_copied": copied, "copied_path": item.rel(ep_path) if copied else None, "word_count": len(ep["text"].split()), "ready": True}
         elif resolved_kind == "markdown":
             src_p = safe_path(source)
             require(src_p.is_file(), f"Text file not found: {src_p}")
@@ -760,7 +799,8 @@ def add_source(
             shutil.copy2(src_p, dest)
             item.record(dest)
             props, body = parse_markdown(dest.read_text(encoding="utf-8-sig"))
-            entry = {"id": src_id, "kind": "markdown", "source": src_p.name, "title": label or extract_title(props, body, src_p.stem), "author": props.get("author") or props.get("speaker"), "date": props.get("date"), "content": item.rel(dest), "sha256": sha256_file(dest), "word_count": len(body.split()), "ready": True}
+            digest = sha256_file(dest)
+            entry = {"id": src_id, "kind": "markdown", "source": src_p.name, "source_sha256": digest, "title": label or extract_title(props, body, src_p.stem), "author": props.get("author") or props.get("speaker"), "date": props.get("date"), "content": item.rel(dest), "sha256": digest, "word_count": len(body.split()), "ready": True}
         else:
             require(False, f"Unsupported source kind: {resolved_kind}")
 
@@ -1062,26 +1102,46 @@ def run_visuals(
                 item.save()
         return {"status": "ok", "image": str(dest), "markdown": f"![{Path(out_name).stem}](images/{out_name})", "sha256": sha256_file(dest)}
 
-    archive, base_out, talk_start, talk_end, log = _resolve_media_target(d, talk)
-    t_start = parse_timestamp(start) if start else talk_start
-    t_end = parse_timestamp(end) if end else talk_end
+    # Hold exclusive lock for the full visual extraction so concurrent `clean --apply` cannot race.
+    ctx = Item.open(d, readonly=False) if (d / MANIFEST_FILE).is_file() else nullcontext(None)
+    with ctx as item:
+        if item is not None:
+            src = item.primary_media_source()
+            require(src is not None and src.get("archive"), f"No media archive found in {d}")
+            assert src is not None
+            archive = item.resolve(src["archive"])
+            work_dir = item.ensure_work_dir()
+            if talk is not None:
+                t = next((x for x in item.data.get("talks", []) if x["number"] == talk), None)
+                require(t is not None, f"Talk #{talk} not found")
+                assert t is not None
+                base_out = work_dir / "talks" / t["folder"]
+                talk_start, talk_end = float(t["start_sec"]), float(t["end_sec"])
+            else:
+                base_out = work_dir
+                talk_start = talk_end = None
+            log = item.log
+        else:
+            archive, base_out, talk_start, talk_end, log = _resolve_media_target(d, talk)
+        t_start = parse_timestamp(start) if start else talk_start
+        t_end = parse_timestamp(end) if end else talk_end
 
-    if action == "overview":
-        paths, times = extract_overview(archive, base_out / "overview", count=12, start=t_start, end=t_end, log=log)
-        return {"status": "ok", "archive": str(archive), "frames": [str(p) for p in paths], "timestamps": times}
-    if action == "burst":
-        require(at, "Provide --at timestamp(s) in seconds")
-        assert at is not None
-        if talk_start is not None and talk_end is not None:
-            require(all(talk_start <= t < talk_end for t in at), f"Timestamps must fall inside talk window {talk_start}..{talk_end}")
-        paths = extract_burst(archive, base_out / "burst", at, burst_size=5, log=log)
-        return {"status": "ok", "archive": str(archive), "frames": [str(p) for p in paths]}
-    if action == "scenes":
-        items = extract_scenes(archive, base_out / "scenes", threshold=threshold, min_interval=min_interval, start=t_start, end=t_end, max_frames=max_frames, log=log)
-        return {"status": "ok", "archive": str(archive), "frames": items}
-    if action == "montage":
-        sheets = build_montage(archive, base_out / "montage", interval=interval, cols=cols, rows=rows, start=t_start, end=t_end, log=log)
-        return {"status": "ok", "archive": str(archive), "montages": [str(p) for p in sheets]}
+        if action == "overview":
+            paths, times = extract_overview(archive, base_out / "overview", count=12, start=t_start, end=t_end, log=log)
+            return {"status": "ok", "archive": str(archive), "frames": [str(p) for p in paths], "timestamps": times}
+        if action == "burst":
+            require(at, "Provide --at timestamp(s) in seconds")
+            assert at is not None
+            if talk_start is not None and talk_end is not None:
+                require(all(talk_start <= t < talk_end for t in at), f"Timestamps must fall inside talk window {talk_start}..{talk_end}")
+            paths = extract_burst(archive, base_out / "burst", at, burst_size=5, log=log)
+            return {"status": "ok", "archive": str(archive), "frames": [str(p) for p in paths]}
+        if action == "scenes":
+            items = extract_scenes(archive, base_out / "scenes", threshold=threshold, min_interval=min_interval, start=t_start, end=t_end, max_frames=max_frames, log=log)
+            return {"status": "ok", "archive": str(archive), "frames": items}
+        if action == "montage":
+            sheets = build_montage(archive, base_out / "montage", interval=interval, cols=cols, rows=rows, start=t_start, end=t_end, log=log)
+            return {"status": "ok", "archive": str(archive), "montages": [str(p) for p in sheets]}
 
     require(False, f"Unsupported visuals action: {action}")
     raise AssertionError("unreachable")

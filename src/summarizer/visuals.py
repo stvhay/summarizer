@@ -282,7 +282,10 @@ def optimize_images(
         dest_name = names[idx] if names else src_path.name
         if not Path(dest_name).suffix:
             dest_name += src_path.suffix or ".jpg"
-        require(bool(re.fullmatch(r"[A-Za-z0-9._-]+", dest_name)) and dest_name not in (".", ".."), f"Invalid output image name: {dest_name}")
+        if names is not None:
+            require(bool(re.fullmatch(r"[A-Za-z0-9._-]+", dest_name)) and dest_name not in (".", ".."), f"Invalid output image name: {dest_name}")
+        else:
+            dest_name = re.sub(r"[^A-Za-z0-9._-]+", "-", dest_name).strip(".-") or f"image-{idx + 1}.jpg"
         dest = contained_path(out_dir, dest_name)
         if has_magick:
             run_cmd(["magick", src_path, "-strip", "-quality", str(quality), "-resize", f"{max_width}x>", dest], log=log)

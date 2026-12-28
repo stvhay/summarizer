@@ -9,8 +9,15 @@ import re
 
 from .core import FFMPEG, FFMPEG_FORCE, require, run_cmd, stamp_ms
 
-_SPEAKER_PREFIX_RE = re.compile(r"^(SPEAKER_\d{2}|Speaker\s+\d+|[A-Z][A-Za-z0-9.'-]*(?:[ \t]+[A-Za-z0-9.'-]+){0,4}):[ \t]+(.+)$", re.DOTALL)
-_SPEAKER_LABEL_RE = re.compile(r"^(?:SPEAKER_\d{2}|Speaker\s+\d+|[A-Z][A-Za-z0-9.'-]*(?:[ \t]+[A-Za-z0-9.'-]+){0,4})$")
+_SPEAKER_LABEL_RE = re.compile(
+    r"^(?:SPEAKER_\d{2}|Speaker\s+\d+|(?:(?:Dr|Mr|Mrs|Ms|Prof)\.[ \t]+)?[A-Z][A-Za-z.'-]*"
+    r"(?:[ \t]+(?:(?:de|da|del|van|von|la|le|al)[ \t]+)?(?:[A-Z][A-Za-z.'-]*|\d{1,2})){0,3})$"
+)
+_SPEAKER_PREFIX_RE = re.compile(
+    r"^(SPEAKER_\d{2}|Speaker\s+\d+|(?:(?:Dr|Mr|Mrs|Ms|Prof)\.[ \t]+)?[A-Z][A-Za-z.'-]*"
+    r"(?:[ \t]+(?:(?:de|da|del|van|von|la|le|al)[ \t]+)?(?:[A-Z][A-Za-z.'-]*|\d{1,2})){0,3}):[ \t]+(.+)$",
+    re.DOTALL,
+)
 _VTT_VOICE_RE = re.compile(r"^<v\s+([^>]+)>(.+)$", re.DOTALL)
 _NON_SPEAKER_WORDS = {
     "note", "warning", "tip", "step", "example", "figure", "table", "equation",

@@ -22,6 +22,7 @@ LOCK_FILE = ".summarizer.lock"
 WORK_DIR = ".work"
 SMALL_HASH_LIMIT = 16 * 1024 * 1024
 ITEM_KINDS = ("video", "podcast", "conference", "dossier", "recipe", "textbook")
+_EDITABLE_ROOT_NOTES = {"synthesis.md", "README.md", "recipe.draft.md", "chapter.draft.md"}
 
 
 def _fingerprint(path: Path) -> dict[str, object]:
@@ -52,9 +53,21 @@ class Item:
         try:
             if self.manifest_path.is_file():
                 self.data = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+            self._migrate_legacy_editable_notes()
         except Exception:
             self._lock.close()
             raise
+
+    def _migrate_legacy_editable_notes(self) -> None:
+        files = self.data.get("files")
+        if not isinstance(files, dict):
+            return
+        notes: list[str] = self.data.setdefault("notes", [])
+        for key in list(files.keys()):
+            if key in _EDITABLE_ROOT_NOTES:
+                files.pop(key, None)
+                if key not in notes:
+                    notes.append(key)
 
     @property
     def log(self) -> Path | None:

@@ -274,8 +274,8 @@ def embed_subtitles_verified(
     *,
     audio_only: bool = False,
     log: Path | None = None,
-) -> int:
-    """Losslessly embed/replace SRT subtitles, verifying A/V packet hashes and exact cue round-trip."""
+) -> tuple[int, dict[str, str]]:
+    """Losslessly embed/replace SRT subtitles, verifying A/V packet hashes, cues, and computing hashes before swap."""
     candidate = archive.parent / f".tmp-sub-{archive.name}"
     try:
         run_cmd(
@@ -299,8 +299,9 @@ def embed_subtitles_verified(
         require(sub_streams, "Embedded subtitle stream missing in candidate archive")
         sub_index = sub_streams[-1]
         require(embedded_cues(candidate, sub_index) == cues, "Embedded subtitle text/timing differs")
+        hashes = _record_packet_hashes(candidate)
         os.replace(candidate, archive)
-        return sub_index
+        return sub_index, hashes
     finally:
         candidate.unlink(missing_ok=True)
 
@@ -320,23 +321,26 @@ def _apply_diarization(
     force: bool = False,
     log: Path | None,
 ) -> tuple[list[Cue], str | None, Path | None]:
+    original_cues = cues
     already, _ = detect_diarization(cues)
     if already and not force:
         return cues, "source", None
     if diarize == "off":
         return cues, None, None
-    if force and already:
-        cues = [Cue(c.start_ms, c.end_ms, c.text, None) for c in cues]
-    if any("[SPEAKER_TURN]" in c.text for c in cues):
-        tdrz = parse_tinydiarize_cues(cues)
+    work_cues = [Cue(c.start_ms, c.end_ms, c.text, None) for c in cues] if (force and already) else cues
+    if any("[SPEAKER_TURN]" in c.text for c in work_cues):
+        tdrz = parse_tinydiarize_cues(work_cues)
         if detect_diarization(tdrz)[0]:
             return tdrz, "tinydiarize", None
     if diarize == "tinydiarize":
-        return cues, None, None
+        return (original_cues, "source", None) if already else (cues, None, None)
     if wav_path is None or not wav_path.is_file():
         wav_path = extract_wav(archive, work_dir / f"{ident}.wav", log=log)
     segments = diarize_audio(wav_path, config, backend=diarize, num_speakers=num_speakers, log=log)
     if not segments:
+        if already:
+            item.add_warning("Replacement diarization returned no segments; existing speaker labels preserved.")
+            return original_cues, "source", None
         if diarize == "auto":
             item.add_warning(
                 "Audio is not diarized and local diarization models are absent; "
@@ -345,7 +349,7 @@ def _apply_diarization(
         return cues, None, None
     diar_path = out_dir / "diarization.json"
     atomic_write_json(diar_path, [{"start_ms": s.start_ms, "end_ms": s.end_ms, "speaker": s.speaker} for s in segments])
-    return align_speakers(cues, segments), "sherpa-onnx", diar_path
+    return align_speakers(work_cues, segments), "sherpa-onnx", diar_path
 
 
 def _finalize_media_transcript(
@@ -357,7 +361,7 @@ def _finalize_media_transcript(
     out_dir: Path,
     group_transcript: bool = True,
 ) -> tuple[Path, Path, int, dict[str, str]]:
-    """Stage SRT, verify lossless embedding + cue round-trip, then atomically write durable SRT & transcript."""
+    """Stage SRT/transcript/candidate archive, verify round-trip and hashes, then swap atomically."""
     work_dir = item.ensure_work_dir()
     staged_srt = work_dir / f"{ident}.staged.srt"
     srt_text = render_srt(cues)
@@ -368,14 +372,22 @@ def _finalize_media_transcript(
         == [(c.start_ms, c.end_ms, c.text, c.speaker) for c in cues],
         "Subtitle serialization round-trip changed speaker or cue content",
     )
-    sub_index = embed_subtitles_verified(
-        archive, staged_srt, roundtripped, audio_only=(archive.suffix == ".mka"), log=item.log
-    )
+    txt_text = format_transcript(roundtripped, group_paragraphs=group_transcript)
     srt_out = out_dir / f"{ident}.srt"
     txt_out = out_dir / f"{ident}.transcript.txt"
-    atomic_write_text(srt_out, srt_text)
-    atomic_write_text(txt_out, format_transcript(roundtripped, group_paragraphs=group_transcript))
-    hashes = _record_packet_hashes(archive)
+    tmp_srt = out_dir / f".tmp-{ident}.srt"
+    tmp_txt = out_dir / f".tmp-{ident}.transcript.txt"
+    atomic_write_text(tmp_srt, srt_text)
+    atomic_write_text(tmp_txt, txt_text)
+    try:
+        sub_index, hashes = embed_subtitles_verified(
+            archive, staged_srt, roundtripped, audio_only=(archive.suffix == ".mka"), log=item.log
+        )
+        os.replace(tmp_srt, srt_out)
+        os.replace(tmp_txt, txt_out)
+    finally:
+        tmp_srt.unlink(missing_ok=True)
+        tmp_txt.unlink(missing_ok=True)
     item.record(archive)
     item.record(srt_out)
     item.record(txt_out)
@@ -444,7 +456,7 @@ def _enforce_source_identity(
     item: Item,
     ident: str,
     *,
-    source: str,
+    source_digest: str,
     episode_guid: str | None = None,
     src_sha256: str | None = None,
 ) -> dict | None:
@@ -455,7 +467,7 @@ def _enforce_source_identity(
     same_origin = (
         (episode_guid is not None and existing.get("episode_guid") == episode_guid)
         or (src_sha256 is not None and existing.get("source_sha256") == src_sha256)
-        or (episode_guid is None and src_sha256 is None and existing.get("source") == source)
+        or (episode_guid is None and src_sha256 is None and existing.get("source_digest") == source_digest)
     )
     require(same_origin, f"Source ID '{ident}' already belongs to a different source; pick a unique --id")
     return existing
@@ -501,9 +513,16 @@ def acquire_media(
 
     if feed_episode is not None:
         audio_url = feed_episode["audio_url"]
-        episode_guid = str(feed_episode.get("guid") or audio_url)
-        slug_part = re.sub(r"[^A-Za-z0-9_-]+", "-", episode_guid).strip("-")[:24] or "ep"
-        ident = validate_id(source_id or f"{slug_part}-{sha256_text(episode_guid, 8)}")
+        raw_guid = str(feed_episode.get("guid") or "")
+        # Hash fallback GUIDs derived from enclosure URLs so auth tokens never land in manifest.json.
+        if raw_guid and raw_guid != audio_url and not is_http_url(raw_guid):
+            episode_guid = raw_guid
+            slug_part = re.sub(r"[^A-Za-z0-9_-]+", "-", raw_guid).strip("-")[:24] or "ep"
+            ident = validate_id(source_id or f"{slug_part}-{sha256_text(raw_guid, 8)}")
+        else:
+            key = raw_guid or audio_url
+            episode_guid = "sha256:" + sha256_text(key, 32)
+            ident = validate_id(source_id or f"ep-{sha256_text(key, 12)}")
         public_page = sanitize_public_url(feed_episode.get("link"))
         raw_meta = {
             "id": ident,
@@ -558,25 +577,50 @@ def acquire_media(
         }
         source = str(src_path)
 
-    existing = _enforce_source_identity(item, ident, source=source, episode_guid=episode_guid, src_sha256=src_sha256)
+    source_digest = sha256_text(source, 32)
+    existing = _enforce_source_identity(
+        item, ident, source_digest=source_digest, episode_guid=episode_guid, src_sha256=src_sha256
+    )
     if existing and existing.get("ready") and existing.get("archive") and item.resolve(existing["archive"]).is_file():
         if skip_transcript or existing.get("transcript"):
             return existing
 
     # Pre-extract text subtitles from local video containers (e.g. MP4 mov_text) before Matroska remux.
     preextracted_cues: list[Cue] | None = None
-    if not remote and not audio_only and not subtitles and not skip_transcript:
+    src_av_streams: list[dict] = []
+    if not remote and not audio_only:
         src_streams = ffprobe_info(Path(source))["streams"]
-        tracks = _select_text_track(src_streams, language=lang, subtitle_stream=subtitle_stream)
-        if tracks:
-            emb_srt = work_dir / f"{ident}.embedded.srt"
-            run_cmd([*FFMPEG_FORCE, "-i", source, "-map", f"0:{tracks[0]['index']}", emb_srt], log=item.log)
-            preextracted_cues = parse_srt(emb_srt.read_text(encoding="utf-8-sig"))
+        src_av_streams = [
+            s for s in src_streams
+            if s.get("codec_type") in ("video", "audio") and not s.get("disposition", {}).get("attached_pic")
+        ]
+        if not subtitles and not skip_transcript:
+            tracks = _select_text_track(src_streams, language=lang, subtitle_stream=subtitle_stream)
+            if tracks:
+                emb_srt = work_dir / f"{ident}.embedded.srt"
+                run_cmd([*FFMPEG_FORCE, "-i", source, "-map", f"0:{tracks[0]['index']}", emb_srt], log=item.log)
+                preextracted_cues = parse_srt(emb_srt.read_text(encoding="utf-8-sig"))
 
     archive = out_dir / f"{ident}{ext}"
+    # Refuse reusing an unrecorded archive file, and persist pending source identity before acquisition.
+    if existing is None and archive.exists():
+        raise ValueError(f"Unrecorded archive already exists for source ID '{ident}': {archive}")
     meta_path = out_dir / f"{ident}.meta.json"
     atomic_write_json(meta_path, compact_metadata(raw_meta))
     item.record(meta_path)
+    stored_source = (sanitize_public_url(feed_episode.get("link")) or f"podcast:{ident}") if feed_episode is not None else (sanitize_public_url(source) if remote else source)
+    if existing is None:
+        item.upsert_source({
+            "id": ident,
+            "kind": "podcast" if audio_only else "video",
+            "source": stored_source,
+            "source_digest": source_digest,
+            "episode_guid": episode_guid,
+            "source_sha256": src_sha256,
+            "archive": item.rel(archive),
+            "ready": False,
+        })
+        item.save()
 
     if not archive.is_file():
         if feed_episode is not None or (remote and audio_only and urlparse(audio_url).path.lower().endswith(tuple(AUDIO_EXTS))):
@@ -607,7 +651,11 @@ def acquire_media(
             if audio_only:
                 cmd = [*FFMPEG_FORCE, "-i", source, "-vn", "-map", "0:a:0", "-c:a", "copy", archive]
             else:
-                cmd = [*FFMPEG_FORCE, "-i", source, "-map", "0:v", "-map", "0:a", "-map_metadata", "0", "-map_chapters", "0", "-c", "copy", archive]
+                # Preserve exact original A/V stream ordering (e.g. audio-first MP4/MKV) while dropping mov_text/attached_pic.
+                cmd = [*FFMPEG_FORCE, "-i", source]
+                for stream in src_av_streams:
+                    cmd.extend(["-map", f"0:{stream['index']}"])
+                cmd.extend(["-map_metadata", "0", "-map_chapters", "0", "-c", "copy", archive])
             run_cmd(cmd, log=item.log)
 
     info = verify_archive(archive, no_subtitles=True, audio_only=audio_only, log=item.log)
@@ -633,9 +681,7 @@ def acquire_media(
         except Exception as exc:
             item.add_warning(f"Podcast chapters skipped: {exc}")
 
-    # Store clean public source reference (never raw feed URL with auth query strings).
-    stored_source = (sanitize_public_url(source) or f"podcast:{ident}") if feed_episode is not None else (sanitize_public_url(source) if remote else source)
-
+    # Record clean public source reference (never raw feed URL with tokens).
     if skip_transcript:
         raw_sub_path: Path | None = None
         if subtitles:
@@ -649,6 +695,7 @@ def acquire_media(
             "id": ident,
             "kind": "podcast" if audio_only else "video",
             "source": stored_source,
+            "source_digest": source_digest,
             "episode_guid": episode_guid,
             "source_sha256": src_sha256,
             "title": raw_meta.get("title") or ident,
@@ -730,6 +777,7 @@ def acquire_media(
         "id": ident,
         "kind": "podcast" if audio_only else "video",
         "source": stored_source,
+        "source_digest": source_digest,
         "episode_guid": episode_guid,
         "source_sha256": src_sha256,
         "title": raw_meta.get("title") or ident,
