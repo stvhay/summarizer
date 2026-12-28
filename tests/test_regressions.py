@@ -1917,12 +1917,108 @@ class RegressionsTest(unittest.TestCase):
 
             # Performance stress checks (< 0.3s each).
             for label, payload in (
-                ("data_uri_digits", "data:image/png;base64," + ("0" * 10000) + "abc=="),
+                ("data_uri_digits", '<img src="data:image/png;base64,' + ("0" * 10000) + 'abc==">'),
                 ("angle_slashes", "<http:" + ("/" * 100000)),
                 ("rep_semi", "e.com;" * 20000),
                 ("rep_q", "e.com?" * 20000),
             ):
                 p = gdir / f"perf9_{label}.md"
+                p.write_text("# T\n\n" + payload + "\n")
+                t0 = time.monotonic()
+                adapt_for_gist(p, gdir)
+                self.assertLess(time.monotonic() - t0, 0.3, label)
+
+    def test_round10_prefix_punctuation_semicolons_nested_urls_and_md_boundaries(self) -> None:
+        import time
+
+        self.assertNotIn(
+            "SECRET",
+            sanitize_public_url("https://e.com/a#ssh://ghp_SECRET@h/x") or "",
+        )
+        self.assertNotIn(
+            "SECRET",
+            sanitize_public_url("https://proxy.e.com/?https://u:SECRET@h/a") or "",
+        )
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw).resolve()
+            gdir = tmp / "gist-r10"
+            gdir.mkdir()
+
+            secret_cases = [
+                ("paren_hash.md", "EXAMPLE", "www.example.com/page(v2)#access_token=EXAMPLE\n"),
+                ("fetch_tok.md", "SECRET", 'fetch("/cb?token=SECRET")\n'),
+                ("axios_tok.md", "SECRET", 'axios.get("/api/v1/me?access_token=SECRET")\n'),
+                ("json_tok.md", "SECRET", '{"url":"/cb?token=SECRET"}\n'),
+                ("curl_var.md", "SECRET", 'curl "$HOST/api/v1/cb?access_token=SECRET"\n'),
+                ("tpl_tok.md", "SECRET", "{{base}}/cb?token=SECRET\n"),
+                ("brace_tok.md", "SECRET", "/api/users/{id}/x?token=SECRET\n"),
+                ("td_tok.md", "SECRET", "<td>e.com/cb?token=SECRET</td>\n"),
+                ("code_tok.md", "SECRET", "<code>e.com/cb?token=SECRET</code>\n"),
+                ("div_tok.md", "SECRET", '<div data-url="/cb?token=SECRET">\n'),
+                ("pipe_code.md", "SECRET", "|`e.com/cb?token=SECRET`|\n"),
+                ("see_paren.md", "SECRET", "see(e.com/cb?token=SECRET)\n"),
+                ("wiki_paren.md", "SECRET", "en.wikipedia.org/wiki/Foo_(bar)?token=SECRET\n"),
+                ("fetch_key.md", "SECRET", 'fetch("/cb?key=SECRET")\n'),
+                ("cb_jsess.md", "EXAMPLE", "cb/a;jsessionid=EXAMPLE\n"),
+                ("login_jsess.md", "SECRET", "app/login;jsessionid=SECRET\n"),
+                ("cart_jsess.md", "SECRET", "shop/cart;jsessionid=SECRET\n"),
+                ("myhost_tok.md", "SECRET", "myhost:8080?token=SECRET\n"),
+                ("db_pw_q.md", "SECRET", "db:5432?password=SECRET\n"),
+                ("db_pw_semi.md", "SECRET", "db:5432;password=SECRET\n"),
+                ("maps_key.md", "SECRET", "maps/api?key=SECRET\n"),
+                ("v1_key.md", "SECRET", "v1/models?key=SECRET\n"),
+                ("api_hash_key.md", "SECRET", "api/data#key=SECRET\n"),
+                ("proxy_whole_q.md", "SECRET", "https://proxy.e.com/?https://u:SECRET@h/a\n"),
+                ("proxy_git_q.md", "SECRET", "https://proxy.e.com/?https://ghp_SECRET@github.com/a\n"),
+                ("frag_whole.md", "SECRET", "https://e.com/a#https://u:SECRET@h/x\n"),
+                ("cap16_sep.md", "SECRET", ("foo;" * 16) + "e.com/cb?token=SECRET\n"),
+                ("list_dash_ref.md", "SECRET", "- [a]: cb?token=SECRET\n"),
+                ("list_num_ref.md", "SECRET", "1. [a]: cb?token=SECRET\n"),
+                ("ba_q_sec.md", "SECRET", "https://e.com/a?basic-auth=on?SECRET\n"),
+                ("enc_semi.md", "SECRET", "e.com%3bjsessionid=SECRET\n"),
+                ("ba_bold_sec.md", "SECRET", "**[page](https://example.com/a?basic-auth=SECRET)**\n"),
+                ("ba_bang_sec.md", "SECRET", "[page](https://example.com/a?basic-auth=SECRET)!\n"),
+                ("ba_ang_bang_sec.md", "SECRET", "<https://example.com/a?basic-auth=SECRET>!\n"),
+                ("ba_adj_sec.md", "SECRET", "[page](https://example.com/a?basic-auth=on)[next](https://example.com/b?basic-auth=SECRET)\n"),
+            ]
+            for fname, secret_val, body in secret_cases:
+                note = gdir / fname
+                note.write_text("# T\n\n" + body)
+                with self.assertRaises((SummarizerError, ValueError), msg=fname) as ctx:
+                    adapt_for_gist(note, gdir)
+                self.assertNotIn(secret_val, str(ctx.exception), fname)
+
+            ok_cases = [
+                ("ftp_anon.md", "ftp://anonymous@h/x\n"),
+                ("git_git.md", "git://git@github.com/a\n"),
+                ("svn_ssh.md", "svn+ssh://svn@h/x\n"),
+                ("ssh_git_rev.md", "ssh+git://git@github.com/a/b.git\n"),
+                ("rw_semi.md", "Read/write;key=5\n"),
+                ("and_or_q.md", "and/or?key=5\n"),
+                ("time_semi.md", "12:30;key=9\n"),
+                ("math_semi.md", "$P(x/y;\\theta_{key}=5)$\n"),
+                ("fn_slash_q.md", "f(x/y)?key=5\n"),
+                ("cpp_semi.md", "std::map<a/b>;key=5\n"),
+                ("yaml_semi.md", "config.yaml;token=5\n"),
+                ("os_semi.md", "os.environ;key=5\n"),
+                ("ba_bold.md", "**[page](https://example.com/a?basic-auth=on)**\n"),
+                ("ba_bang.md", "[page](https://example.com/a?basic-auth=on)!\n"),
+                ("ba_ang_bang.md", "<https://example.com/a?basic-auth=on>!\n"),
+                ("ba_ang_bold.md", "**<https://example.com/a?basic-auth=on>**\n"),
+                ("ba_adj.md", "[page](https://example.com/a?basic-auth=on)[next](https://example.com)\n"),
+            ]
+            for fname, body in ok_cases:
+                note = gdir / fname
+                note.write_text("# T\n\n" + body)
+                adapt_for_gist(note, gdir)
+
+            # Linear scaling checks (< 0.3s each).
+            for label, payload in (
+                ("long_key", "https://e.com/a?" + ("a_" * 65000) + "=1"),
+                ("md_unclosed", "](" * 30000),
+                ("md_nested", "]((" * 30000),
+            ):
+                p = gdir / f"perf10_{label}.md"
                 p.write_text("# T\n\n" + payload + "\n")
                 t0 = time.monotonic()
                 adapt_for_gist(p, gdir)

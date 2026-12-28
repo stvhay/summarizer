@@ -68,7 +68,7 @@ _ALLOWED_KEY_NAMES = {
     "supportticket", "jiraticket", "bugticket", "issueticket", "helpticket",
     "movieticket", "flightticket", "trainticket", "concertticket",
 }
-_PUBLIC_USER_SCHEMES = {"ssh", "git+ssh", "sftp", "scp", "rsync"}
+_PUBLIC_USER_SCHEMES = {"ssh", "git+ssh", "ssh+git", "svn+ssh", "sftp", "scp", "rsync", "ftp", "git"}
 _PUBLIC_USERNAMES = {"git", "anonymous", "anon", "guest", "hg", "svn", "readonly", "public"}
 _UNAMBIGUOUS_SEMI_KEYS = {
     "jsessionid", "phpsessid", "sessionid", "sessid",
@@ -93,10 +93,9 @@ _UNAMBIGUOUS_SEMI_SUBSTRINGS = (
     "proxyticket", "loginticket", "ticketid", "samlresponse",
 )
 _HOST_PORT_RE = re.compile(
-    r"^(?:localhost|[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+|\[[0-9a-f:]+\]):\d{1,5}(?:/|$)",
+    r"^(?:[a-z0-9-]{0,62}[a-z][a-z0-9-]{0,62}|[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+|\[[0-9a-f:]+\]):\d{1,5}$",
     re.IGNORECASE,
 )
-_INVALID_REF_PREFIX_CHARS = set("$\\{}<>\"'`()[]")
 _BOOL_FLAG_VALUES = {"", "0", "1", "true", "false", "on", "off", "yes", "no"}
 _URL_START_RE = r"(?:[a-z][a-z0-9+.-]{0,31}://(?=[^\s<>\"`])|https?:[\\/]*+(?=[^\s<>\"`])|(?:(?://|\\\\|/\\|\\\/)(?=[^\s<>\"`])))"
 _ANGLE_URL_RE = re.compile(rf"<({_URL_START_RE}[^<>\r\n]++)>", re.IGNORECASE)
@@ -109,9 +108,9 @@ _EMBEDDED_URL_RE = re.compile(
     re.IGNORECASE,
 )
 _URL_LINE_CHECK_RE = re.compile(r"(?:[a-z][a-z0-9+.-]{0,31}://|https?:|//|\]\()", re.IGNORECASE)
-_URL_LINE_QA_RE = re.compile(r"[?&][ \t]*([A-Za-z0-9_.%\\\[\]-]{1,64})=([^\s<>\"'`&;#?]*+)")
+_URL_LINE_QA_RE = re.compile(r"[?&][ \t]*([A-Za-z0-9_.%\\\[\]-]{1,64})=([^\s<>\"'`&;#]*+)")
 _MD_REFDEF_RE = re.compile(
-    r"^[ \t>]{0,16}\[[^\]\r\n]{1,200}\]:[ \t]*(?:\r?\n[ \t>]{0,16})?(?:<([^<>\r\n]++)>|(\S++))",
+    r"^[ \t>]{0,16}(?:(?:[-*+]|\d{1,4}[.)])[ \t]{1,4})?\[[^\]\r\n]{1,200}\]:[ \t]*(?:\r?\n[ \t>]{0,16})?(?:<([^<>\r\n]++)>|(\S++))",
     re.MULTILINE,
 )
 _HTML_ATTR_URL_RE = re.compile(r"""\b(?:href|src|cite|srcset|poster|action|formaction|data)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'<>`]+))""", re.IGNORECASE)
@@ -119,18 +118,34 @@ _HTML_SEMICOLON_ENTITY_RE = re.compile(r"&(?:[A-Za-z][A-Za-z0-9]{1,31}|#\d{1,7}|
 _MD_ESC_RE = re.compile(r"\\([!\"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~])")
 
 
+def _find_md_dest_spans(text: str) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    stack: list[tuple[str, int]] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "]" and i + 1 < n and text[i + 1] == "(":
+            stack.append(("md", i + 2))
+            i += 2
+        elif ch == "(":
+            stack.append(("p", i))
+            i += 1
+        elif ch == ")":
+            if stack:
+                kind, start = stack.pop()
+                if kind == "md":
+                    spans.append((start, i))
+            i += 1
+        else:
+            i += 1
+    spans.sort()
+    return spans
+
+
 def _iter_md_targets(text: str):
-    pos = 0
-    while True:
-        idx = text.find("](", pos)
-        if idx == -1:
-            break
-        start = idx + 2
-        end = text.find(")", start)
-        if end == -1:
-            break
-        yield text[start:end]
-        pos = end + 1
+    for s, e in _find_md_dest_spans(text):
+        yield text[s:e]
 
 
 def _unescape_md(raw: str) -> str:
@@ -170,11 +185,11 @@ def _is_secret_query_key(key: str) -> bool:
         base_word = word.rstrip("0123456789")
         if word in _SECRET_WORD_TOKENS or base_word in _SECRET_WORD_TOKENS:
             return True
-    tokens = [compact_full] if compact_full else []
+    tokens: set[str] = {compact_full} if compact_full else set()
     for part in re.findall(r"[a-z0-9_-]+", norm):
         cp = re.sub(r"[^a-z0-9]+", "", part)
-        if cp and cp not in tokens:
-            tokens.append(cp)
+        if cp:
+            tokens.add(cp)
     for tok in tokens:
         if tok in _SECRET_QUERY_KEYS or any(frag in tok for frag in _SECRET_KEY_SUBSTRINGS):
             return True
@@ -189,7 +204,9 @@ def _is_secret_kv(key: str, val: str = "", *, allow_bare_key: bool = False) -> b
         raw_k = unquote_plus(raw_k).strip().lower()
     compact_k = re.sub(r"[^a-z0-9]+", "", raw_k)
     if allow_bare_key and compact_k == "key":
-        return False
+        cleaned_v = unquote_plus(val).strip().lower()
+        if cleaned_v in _BOOL_FLAG_VALUES or cleaned_v.isdigit():
+            return False
     if compact_k == "basicauth":
         return unquote_plus(val).strip().lower() not in _BOOL_FLAG_VALUES
     return _is_secret_query_key(key)
@@ -239,25 +256,33 @@ def _blob_has_secret(raw: str, _depth: int = 0, *, allow_bare_key: bool = False)
         return False
     cur = _unescape_html_entities(raw)
     seen: set[str] = set()
+    checked_emb: set[str] = set()
     for _ in range(3):
         if cur in seen:
             break
         seen.add(cur)
         stripped_cur = cur.strip()
-        if _depth < 2 and stripped_cur != raw.strip() and (
+        if _depth < 2 and stripped_cur not in checked_emb and (
             stripped_cur.startswith(("//", "\\\\", "/\\", "\\/"))
             or re.match(r"^(?:[a-z][a-z0-9+.-]{0,31}://|https?:[\\/]*+[^\s<>\"`])", stripped_cur, re.IGNORECASE)
         ):
+            checked_emb.add(stripped_cur)
             if is_secret_url(stripped_cur, _depth=_depth + 1):
                 return True
         if _depth < 2:
             for emb in _EMBEDDED_URL_RE.findall(cur):
-                if emb != raw and is_secret_url(emb, _depth=_depth + 1):
-                    return True
-        for chunk in re.split(r"[?&;#~]", cur):
-            if "=" not in chunk:
+                if emb not in checked_emb:
+                    checked_emb.add(emb)
+                    if is_secret_url(emb, _depth=_depth + 1):
+                        return True
+        for seg in re.split(r"[&;#~]", cur):
+            if "=" not in seg:
                 continue
-            k, _, v = chunk.partition("=")
+            while "?" in seg and seg.find("?") < seg.find("="):
+                seg = seg[seg.find("?") + 1 :]
+            if "=" not in seg:
+                continue
+            k, _, v = seg.partition("=")
             if _is_secret_kv(k, v, allow_bare_key=allow_bare_key):
                 return True
             if _depth < 2 and v and _blob_has_secret(v, _depth + 1):
@@ -272,6 +297,10 @@ def _filter_raw_kv(raw: str, sep: str, *, split_pattern: str = r"[&;]") -> str:
     kept: list[str] = []
     for part in re.split(split_pattern, raw):
         if not part:
+            continue
+        if "=" not in part:
+            if not _blob_has_secret(part):
+                kept.append(part)
             continue
         k, _, v = part.partition("=")
         if not _is_secret_kv(k, v) and not _blob_has_secret(v):
@@ -289,7 +318,7 @@ def _trim_url_candidate(raw: str) -> str:
     end = len(raw)
     while end > 0:
         ch = raw[end - 1]
-        if ch in ".,;'\"`":
+        if ch in ".,;'\"`!":
             end -= 1
         elif ch == ")" and close_p > open_p:
             close_p -= 1
@@ -454,17 +483,29 @@ def redact_url(url: str) -> str:
     return f"{parsed.scheme}://{host}"
 
 
+def _is_host_port_prefix(prefix: str) -> bool:
+    if ":" not in prefix:
+        return False
+    head = prefix.split("/", 1)[0]
+    tail = re.split(r"[\(\"'`<>|]", head)[-1]
+    if tail.startswith("[") and "]:" not in tail:
+        tail = tail[1:]
+    return bool(_HOST_PORT_RE.fullmatch(tail))
+
+
 def _classify_ref_prefix(prefix: str, sep_kind: str) -> str:
-    if not prefix or any(ch in _INVALID_REF_PREFIX_CHARS for ch in prefix):
+    if not prefix:
         return ""
-    if prefix.startswith(("/", "./", "../")) or _HOST_PORT_RE.match(prefix):
+    if prefix.startswith(("/", "./", "../")) or _is_host_port_prefix(prefix):
         return "strong"
     first_seg = prefix.split("/", 1)[0]
     has_dotted_head = "." in first_seg and not first_seg.startswith(".") and not first_seg.endswith(".")
     if "/" in prefix:
         if has_dotted_head or prefix.count("/") >= 2:
             return "strong"
-        return "weak_slash" if sep_kind in ("?", "#", "%3f") else ""
+        if sep_kind in ("?", "#", "%3f"):
+            return "weak_slash"
+        return "dotted_semi" if sep_kind == ";" else ""
     if has_dotted_head:
         if sep_kind in ("?", "#", "%3f"):
             return "strong"
@@ -474,7 +515,7 @@ def _classify_ref_prefix(prefix: str, sep_kind: str) -> str:
 
 def _find_next_sep(low: str, start: int) -> tuple[int, int, str] | None:
     earliest: tuple[int, int, str] | None = None
-    for sep, kind in (("?", "?"), ("#", "#"), (";", ";"), ("%3f", "%3f")):
+    for sep, kind in (("?", "?"), ("#", "#"), (";", ";"), ("%3f", "%3f"), ("%3b", ";")):
         idx = low.find(sep, start)
         if idx != -1 and (earliest is None or idx < earliest[0]):
             earliest = (idx, len(sep), kind)
@@ -492,19 +533,19 @@ def _check_single_token_ref(raw_tok: str) -> bool:
     if re.match(rf"^{_URL_START_RE}", tok, re.IGNORECASE):
         if is_secret_url(tok):
             return True
-        return any(sep in low for sep in ("?", "#", ";", "%3f")) and _blob_has_secret(tok)
+        return any(sep in low for sep in ("?", "#", ";", "%3f", "%3b")) and _blob_has_secret(tok)
     seg_start = 0
     search_pos = 0
     in_semi_host = False
     for _ in range(16):
         found = _find_next_sep(low, search_pos)
         if found is None:
-            break
+            return False
         sep_idx, sep_len, sep_kind = found
         seg_prefix = tok[seg_start:sep_idx]
         tail = tok[sep_idx + sep_len :]
         if not tail or ("=" not in tail and "%" not in tail):
-            break
+            return False
         if seg_start > 0:
             p_left = 0
             while p_left < len(seg_prefix) and seg_prefix[p_left] in "'\"`<>([":
@@ -537,19 +578,38 @@ def _check_single_token_ref(raw_tok: str) -> bool:
             in_semi_host = False
         seg_start = sep_idx + sep_len
         search_pos = seg_start
+    if _find_next_sep(low, search_pos) is not None:
+        rem = tok[search_pos:]
+        if ("=" in rem or "%" in rem) and _blob_has_secret(rem):
+            return True
     return False
 
 
 def _token_is_secret_ref(raw_tok: str) -> bool:
     remaining = raw_tok
     for _ in range(16):
-        idx = remaining.find("](")
-        if idx == -1:
+        md_idx = remaining.find("](")
+        ang_idx = remaining.find("<")
+        if ang_idx != -1 and (md_idx == -1 or ang_idx < md_idx):
+            ang_end = remaining.find(">", ang_idx + 1)
+            if ang_end != -1:
+                inner_ang = remaining[ang_idx + 1 : ang_end]
+                if re.match(rf"^{_URL_START_RE}", inner_ang, re.IGNORECASE):
+                    before_ang = remaining[:ang_idx]
+                    if before_ang and _check_single_token_ref(before_ang):
+                        return True
+                    if _check_single_token_ref(inner_ang):
+                        return True
+                    remaining = remaining[ang_end + 1 :]
+                    if not remaining:
+                        return False
+                    continue
+        if md_idx == -1:
             return _check_single_token_ref(remaining)
-        before = remaining[:idx]
+        before = remaining[:md_idx]
         if before and _check_single_token_ref(before):
             return True
-        after = remaining[idx + 2 :]
+        after = remaining[md_idx + 2 :]
         depth = 1
         end = -1
         for pos, ch in enumerate(after):
@@ -619,6 +679,18 @@ def is_secret_url(url: str, _depth: int = 0) -> bool:
     return unesc != url and _is_secret_url_once(unesc, _depth)
 
 
+def _check_url_piece(raw: str, found: list[str]) -> None:
+    candidate = _trim_url_candidate(raw)
+    if not candidate:
+        return
+    if re.match(rf"^{_URL_START_RE}", candidate, re.IGNORECASE):
+        if is_secret_url(candidate) and candidate not in found:
+            found.append(candidate)
+    elif "=" in candidate and _blob_has_secret(candidate):
+        if "<secret-parameter>" not in found:
+            found.append("<secret-parameter>")
+
+
 def find_secret_urls(text: str) -> list[str]:
     """Statelessly scan raw, Markdown-unescaped, and entity-decoded text for secret URLs."""
     md_text = _unescape_md(text)
@@ -629,28 +701,13 @@ def find_secret_urls(text: str) -> list[str]:
             views.append(candidate_view)
     found: list[str] = []
     for view in views:
+        md_spans = _find_md_dest_spans(view)
         for angle_match in _ANGLE_URL_RE.findall(view):
             candidate = re.sub(r"[\r\n\t]+", "", angle_match).strip()
             if is_secret_url(candidate) and candidate not in found:
                 found.append(candidate)
-        for raw_match in _URL_SCAN_RE.findall(view):
-            if "](" in raw_match:
-                for part in raw_match.split("]("):
-                    candidate = _trim_url_candidate(part)
-                    if not candidate:
-                        continue
-                    if re.match(rf"^{_URL_START_RE}", candidate, re.IGNORECASE):
-                        if is_secret_url(candidate) and candidate not in found:
-                            found.append(candidate)
-                    elif "=" in candidate and _blob_has_secret(candidate):
-                        if "<secret-parameter>" not in found:
-                            found.append("<secret-parameter>")
-            else:
-                candidate = _trim_url_candidate(raw_match)
-                if is_secret_url(candidate) and candidate not in found:
-                    found.append(candidate)
-        for md_match in _iter_md_targets(view):
-            stripped = re.sub(r"[\r\n\t]+", "", md_match).strip()
+        for s, e in md_spans:
+            stripped = re.sub(r"[\r\n\t]+", "", view[s:e]).strip()
             if not stripped:
                 continue
             if stripped.startswith("<") and ">" in stripped:
@@ -662,9 +719,36 @@ def find_secret_urls(text: str) -> list[str]:
             if re.match(rf"^{_URL_START_RE}", collapsed, re.IGNORECASE):
                 if is_secret_url(collapsed) and collapsed not in found:
                     found.append(collapsed)
-            if any(tok in collapsed.lower() for tok in ("?", ";", "#", "%3f")) and _blob_has_secret(collapsed):
+            if any(tok in collapsed.lower() for tok in ("?", ";", "#", "%3f", "%3b")) and _blob_has_secret(collapsed):
                 if "<secret-parameter>" not in found:
                     found.append("<secret-parameter>")
+        si = 0
+        for m in _URL_SCAN_RE.finditer(view):
+            ms, me = m.start(), m.end()
+            while si < len(md_spans) and md_spans[si][1] <= ms:
+                si += 1
+            pos = ms
+            while pos < me:
+                while si < len(md_spans) and md_spans[si][1] <= pos:
+                    si += 1
+                if si < len(md_spans) and md_spans[si][0] <= pos < md_spans[si][1]:
+                    candidate = _trim_url_candidate(view[pos : min(me, md_spans[si][1])])
+                    if candidate and is_secret_url(candidate) and candidate not in found:
+                        found.append(candidate)
+                    pos = md_spans[si][1] + 1
+                elif si < len(md_spans) and pos < md_spans[si][0] - 2 < me:
+                    _check_url_piece(view[pos : md_spans[si][0] - 2], found)
+                    pos = md_spans[si][1] + 1
+                else:
+                    chunk = view[pos:me]
+                    if "](" in chunk:
+                        for part in chunk.split("]("):
+                            _check_url_piece(part, found)
+                    else:
+                        candidate = _trim_url_candidate(chunk)
+                        if candidate and is_secret_url(candidate) and candidate not in found:
+                            found.append(candidate)
+                    break
         for angle_ref, bare_ref in _MD_REFDEF_RE.findall(view):
             cleaned_ref = (angle_ref or bare_ref).strip()
             if not cleaned_ref:
@@ -672,7 +756,7 @@ def find_secret_urls(text: str) -> list[str]:
             if re.match(rf"^{_URL_START_RE}", cleaned_ref, re.IGNORECASE):
                 if is_secret_url(cleaned_ref) and cleaned_ref not in found:
                     found.append(cleaned_ref)
-            if any(tok in cleaned_ref.lower() for tok in ("?", ";", "#", "%3f")) and _blob_has_secret(cleaned_ref):
+            if any(tok in cleaned_ref.lower() for tok in ("?", ";", "#", "%3f", "%3b")) and _blob_has_secret(cleaned_ref):
                 if "<secret-parameter>" not in found:
                     found.append("<secret-parameter>")
         for attr_match in _HTML_ATTR_URL_RE.finditer(view):
@@ -686,7 +770,7 @@ def find_secret_urls(text: str) -> list[str]:
                 if re.match(rf"^{_URL_START_RE}", part, re.IGNORECASE):
                     if is_secret_url(part) and part not in found:
                         found.append(part)
-                elif any(tok in part.lower() for tok in ("?", ";", "#", "%3f")) and _blob_has_secret(part):
+                elif any(tok in part.lower() for tok in ("?", ";", "#", "%3f", "%3b")) and _blob_has_secret(part):
                     if "<secret-parameter>" not in found:
                         found.append("<secret-parameter>")
         for raw_tok in view.split():
@@ -696,9 +780,17 @@ def find_secret_urls(text: str) -> list[str]:
                 break
         for line in view.splitlines():
             if _URL_LINE_CHECK_RE.search(line):
-                for key, raw_val in _URL_LINE_QA_RE.findall(line):
-                    val = _trim_url_candidate(raw_val.partition("](")[0])
-                    if _is_secret_kv(key, val):
+                line_spans = _find_md_dest_spans(line) if "](" in line else []
+                li = 0
+                for m in _URL_LINE_QA_RE.finditer(line):
+                    vs, ve = m.start(2), m.end(2)
+                    while li < len(line_spans) and line_spans[li][1] <= vs:
+                        li += 1
+                    if li < len(line_spans) and line_spans[li][0] <= vs < line_spans[li][1]:
+                        val = line[vs : min(ve, line_spans[li][1])]
+                    else:
+                        val = _trim_url_candidate(m.group(2).partition("](")[0])
+                    if _is_secret_kv(m.group(1), val):
                         if "<secret-parameter>" not in found:
                             found.append("<secret-parameter>")
                         break
