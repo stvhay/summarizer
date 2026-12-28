@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 
 from .core import FFMPEG_FORCE, contained_path, require, run_cmd, safe_path, sha256_text, stamp_ms
 
@@ -309,27 +310,30 @@ def optimize_images(
                         require(False, f"Output path would overwrite another input image: {dest}")
                 except OSError:
                     pass
+    for i, (_, d1) in enumerate(plan):
+        if not d1.exists():
+            continue
+        for _, d2 in plan[i + 1 :]:
+            if d2.exists():
+                try:
+                    require(not os.path.samefile(d1, d2), f"Multiple outputs resolve to the same existing file: {d1}")
+                except OSError:
+                    pass
     out_dir.mkdir(parents=True, exist_ok=True)
     has_magick = bool(shutil.which("magick"))
     outputs: list[Path] = []
     for src_path, dest in plan:
-        in_place = False
-        if dest.exists():
-            try:
-                in_place = os.path.samefile(dest, src_path)
-            except OSError:
-                in_place = False
-        target = (dest.parent / f".tmp-opt-{dest.name}") if in_place else dest
+        fd, tmp_name = tempfile.mkstemp(dir=dest.parent, prefix=".tmp-opt-", suffix=dest.suffix)
+        os.close(fd)
+        tmp_path = Path(tmp_name)
         try:
             if has_magick:
-                run_cmd(["magick", src_path, "-strip", "-quality", str(quality), "-resize", f"{max_width}x>", target], log=log)
+                run_cmd(["magick", src_path, "-strip", "-quality", str(quality), "-resize", f"{max_width}x>", tmp_path], log=log)
             else:
-                run_cmd([*FFMPEG_FORCE, "-i", src_path, "-vf", f"scale='min({max_width},iw)':-2", "-q:v", "2", target], log=log)
-            require(target.is_file() and target.stat().st_size > 0, f"Failed optimizing image: {dest}")
-            if in_place:
-                os.replace(target, dest)
+                run_cmd([*FFMPEG_FORCE, "-i", src_path, "-vf", f"scale='min({max_width},iw)':-2", "-q:v", "2", tmp_path], log=log)
+            require(tmp_path.is_file() and tmp_path.stat().st_size > 0, f"Failed optimizing image: {dest}")
+            os.replace(tmp_path, dest)
         finally:
-            if in_place:
-                target.unlink(missing_ok=True)
+            tmp_path.unlink(missing_ok=True)
         outputs.append(dest)
     return outputs

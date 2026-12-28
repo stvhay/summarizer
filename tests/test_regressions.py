@@ -1109,16 +1109,23 @@ class RegressionsTest(unittest.TestCase):
                         _finalize_media_transcript(item, arch, [Cue(0, 1500, "Try 1.")], ident=ing["id"], out_dir=rdir)
             first_baks = list(rdir.glob(f".bak-{ing['id']}-*{arch.suffix}"))
             self.assertEqual(len(first_baks), 1)
+            self.assertEqual(first_baks[0].read_bytes(), orig_arch)
             self.assertTrue(any("Retained recovery backup" in n for n in getattr(ctx1.exception, "__notes__", [])))
+            after_try1 = arch.read_bytes()
 
-            # Second failed run must NOT delete the first transaction's recovery backup!
+            # Second failed run reaches backup creation and MUST retain BOTH transactions' recovery backups!
             with Item.open(rdir, readonly=False) as item:
-                with patch("summarizer.media.os.replace", side_effect=OSError("disk full 2")):
+                with patch("summarizer.media.os.replace", side_effect=fail_txt_and_arch_restore):
                     with self.assertRaises(OSError):
                         _finalize_media_transcript(item, arch, [Cue(0, 1500, "Try 2.")], ident=ing["id"], out_dir=rdir)
-            self.assertTrue(first_baks[0].is_file())
+            both_baks = list(rdir.glob(f".bak-{ing['id']}-*{arch.suffix}"))
+            self.assertEqual(len(both_baks), 2)
+            self.assertIn(first_baks[0], both_baks)
             self.assertEqual(first_baks[0].read_bytes(), orig_arch)
-            first_baks[0].unlink()
+            second_bak = next(b for b in both_baks if b != first_baks[0])
+            self.assertEqual(second_bak.read_bytes(), after_try1)
+            for b in both_baks:
+                b.unlink()
 
             def interrupt_restore(src_p, dst_p):
                 if Path(dst_p) == target_txt and Path(src_p).name.startswith(".tmp-"):
@@ -1205,3 +1212,240 @@ class RegressionsTest(unittest.TestCase):
             ch1 = extract_epub_chapter(ep, chapter=1)
             self.assertIn("Body text", ch1["text"])
             self.assertNotIn("Later text", ch1["text"])
+
+    def test_round6_security_regressions_and_compound_names(self) -> None:
+        import time
+
+        # 20,000 repeated `](` must run linearly in well under 0.5s.
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw).resolve()
+            gdir = tmp / "gist-r6"
+            gdir.mkdir()
+            mal = gdir / "many_md.md"
+            mal.write_text("# T\n\n" + "](" * 20000 + "\n")
+            t0 = time.monotonic()
+            adapt_for_gist(mal, gdir)
+            self.assertLess(time.monotonic() - t0, 0.5)
+
+            # Nested // and ftp:// credentials stripped by sanitize_public_url too.
+            for raw_u in (
+                "https://e.com/login?next=//u:SECRET@e.com/a",
+                "https://e.com/login?next=%2F%2Fu%3ASECRET%40e.com%2Fa",
+                "https://e.com/login?next=ftp://u:SECRET@e.com/a",
+            ):
+                san = sanitize_public_url(raw_u)
+                self.assertNotIn("SECRET", san or "")
+
+            cases = [
+                ("empty_user_bare.md", "SECRET", "https://:SECRET@e.com/repo.git\n"),
+                ("empty_user_angle.md", "SECRET", "<https://:SECRET@e.com/repo.git>\n"),
+                ("empty_user_href.md", "SECRET", '<a href="https://:SECRET@e.com/repo.git">x</a>\n'),
+                ("empty_user_ref.md", "SECRET", "[r]: https://:SECRET@e.com/repo.git\n"),
+                ("dollar_user.md", "SECRET", "`git clone https://$oauth:SECRET@e.com/r.git`\n"),
+                ("underscore_user.md", "SECRET", "https://_json_key:SECRET@gcr.io/x\n"),
+                ("pct_user.md", "SECRET", "https://%40me:SECRET@e.com/x\n"),
+                ("nested_proto_rel.md", "SECRET", "https://e.com/login?next=//u:SECRET@e.com/a\n"),
+                ("nested_proto_enc.md", "SECRET", "https://e.com/login?next=%2F%2Fu%3ASECRET%40e.com%2Fa\n"),
+                ("nested_ftp.md", "SECRET", "https://e.com/login?next=ftp://u:SECRET@e.com/a\n"),
+                ("www_q.md", "SECRET", "www.e.com/a?token=SECRET\n"),
+                ("rel_href.md", "SECRET", '<a href="/cb?access_token=SECRET">cb</a>\n'),
+                ("rel_ref.md", "SECRET", "[a]: /cb?token=SECRET\n"),
+                ("curl_schemeless.md", "SECRET", "curl e.com/a?api_key=SECRET\n"),
+                ("get_rel.md", "SECRET", "`GET /v1/x?api_key=SECRET`\n"),
+                ("user_pass.md", "SECRET", "https://e.com/a?user_pass=SECRET\n"),
+                ("db_pwd.md", "SECRET", "https://e.com/a?db_pwd=SECRET\n"),
+                ("x_auth.md", "SECRET", "https://e.com/a?x-auth=SECRET\n"),
+                ("my_auth.md", "SECRET", "https://e.com/a?my_auth=SECRET\n"),
+                ("private_sig.md", "SECRET", "https://e.com/a?private_sig=SECRET\n"),
+                ("oauth.md", "SECRET", "https://e.com/a?oauth=SECRET\n"),
+                ("ticket.md", "SECRET", "https://e.com/a?ticket=SECRET\n"),
+                ("saml.md", "SECRET", "https://e.com/a?SAMLResponse=SECRET\n"),
+                ("contained_leak.md", "SECRET", "![x](../cb%3Ftoken%3DSECRET)\n"),
+            ]
+            for fname, secret_val, body in cases:
+                note = gdir / fname
+                note.write_text("# T\n\n" + body)
+                with self.assertRaises((SummarizerError, ValueError), msg=fname) as ctx:
+                    adapt_for_gist(note, gdir)
+                self.assertNotIn(secret_val, str(ctx.exception), fname)
+
+            # Prose with `;key=5` on the same line as an ordinary link must NOT be blocked.
+            mixed_ok = gdir / "mixed_ok.md"
+            mixed_ok.write_text("# T\n\nUse `int x;key=5`; see https://e.com/a\n")
+            rendered, _, _ = adapt_for_gist(mixed_ok, gdir)
+            self.assertIn("int x;key=5", rendered)
+
+    def test_round6_visuals_unique_temp_and_hardlink_safety(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw).resolve()
+            d_out = tmp / "out"; d_out.mkdir()
+            img_a = make_image(d_out / "a.png", color="green", size="16x16")
+            img_tmp = make_image(d_out / ".tmp-opt-a.png", color="red", size="16x16")
+            orig_tmp = img_tmp.read_bytes()
+
+            # 1. Forced encoder failure leaves .tmp-opt-a.png untouched.
+            with patch("summarizer.visuals.run_cmd", side_effect=SummarizerError("encode failed")):
+                with self.assertRaises(SummarizerError):
+                    optimize_images([img_a, img_tmp], d_out, names=["a.png", "b.png"])
+            self.assertTrue(img_tmp.is_file())
+            self.assertEqual(img_tmp.read_bytes(), orig_tmp)
+
+            # 2. Successful optimization preserves both outputs.
+            outs = optimize_images([img_a, img_tmp], d_out, names=["a.png", "b.png"])
+            self.assertEqual(len(outs), 2)
+            self.assertTrue(all(p.is_file() and p.stat().st_size > 0 for p in outs))
+
+            # 3. Output hard-linked to an outside file leaves outside file bytes untouched.
+            outside = tmp / "outside.png"
+            make_image(outside, color="blue", size="16x16")
+            orig_outside = outside.read_bytes()
+            linked_dest = d_out / "linked_out.png"
+            os.link(outside, linked_dest)
+            src = make_image(tmp / "src.png", color="yellow", size="20x20")
+            optimize_images([src], d_out, names=["linked_out.png"])
+            self.assertEqual(outside.read_bytes(), orig_outside)
+
+            # 4. Two outputs pointing to the same existing file on disk are refused.
+            dup1 = d_out / "dup1.png"
+            dup2 = d_out / "dup2.png"
+            make_image(dup1, color="purple", size="16x16")
+            os.link(dup1, dup2)
+            with self.assertRaises(SummarizerError):
+                optimize_images([src, img_a], d_out, names=["dup1.png", "dup2.png"])
+
+    def test_round6_media_duration_pending_fingerprint_meta_diarization_cli_notes_and_epub(self) -> None:
+        from summarizer.cli import main as cli_main
+        import io
+        from contextlib import redirect_stdout
+
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw).resolve()
+            ws = tmp / "local"
+            env = {"SUMMARIZER_CONFIG": str(tmp / "cfg.toml"), "SUMMARIZER_ALLOW_PRIVATE_NET": "1"}
+            cfg = load_config()
+
+            # 1. Zero/missing/NaN duration on candidate replacement fails BEFORE os.replace.
+            leg_dir = ws / "summaries" / "dur-guard"
+            leg_dir.mkdir(parents=True)
+            orig_aud = make_audio(tmp / "orig.mka", duration=2.0)
+            orig_bytes = orig_aud.read_bytes()
+            arch_p = leg_dir / "ep1-d.mka"
+            arch_p.write_bytes(orig_bytes)
+            feed_url = "https://example.invalid/dur.xml"
+            feed_dig = canonical_source_digest(feed_url)
+            orig_mf = json.dumps({
+                "version": 1, "kind": "podcast", "slug": "dur-guard", "ready": False, "files": {},
+                "sources": [{
+                    "id": "ep1-d", "kind": "podcast", "source": "podcast:ep1-d",
+                    "source_digest": feed_dig, "episode_guid": "ep1",
+                    "archive": "ep1-d.mka", "archive_verified": False, "ready": False,
+                }],
+            })
+            (leg_dir / "manifest.json").write_text(orig_mf)
+            site = tmp / "dur-site"; site.mkdir()
+            make_audio(site / "rep.mp3", duration=2.0)
+            with patch.dict(os.environ, {"SUMMARIZER_ALLOW_PRIVATE_NET": "1"}):
+                with LocalServer(site) as srv:
+                    ep = {"title": "E", "guid": "ep1", "audio_url": f"{srv.url}/rep.mp3"}
+                    for bad_fmt in ({}, {"duration": "0"}, {"duration": "nan"}):
+                        fake_info = {"format": {"format_name": "matroska", **bad_fmt}, "streams": [{"codec_type": "audio"}]}
+                        with patch("summarizer.media.verify_archive", return_value=fake_info):
+                            with Item.open(leg_dir, readonly=False) as item:
+                                with self.assertRaises(SummarizerError):
+                                    acquire_media(item, cfg, source=feed_url, audio_only=True, feed_episode=ep)
+                        self.assertEqual(arch_p.read_bytes(), orig_bytes)
+                        self.assertEqual((leg_dir / "manifest.json").read_text(), orig_mf)
+
+            # 2. Swapping a verified pending archive with different bytes causes retranscribe_item to reject.
+            aud = make_audio(tmp / "p_swap.mp3", duration=2.0)
+            run_cli("ingest", aud, "--workspace", ws, "--kind", "podcast", "--slug", "swap-guard", "--subtitles", tmp / "missing.srt", ok=False, env=env)
+            sdir = ws / "summaries" / "swap-guard"
+            smf = json.loads((sdir / "manifest.json").read_text())
+            s_arch = sdir / smf["sources"][0]["archive"]
+            s_orig = s_arch.read_bytes()
+            other_aud = make_audio(tmp / "other.mka", duration=4.0)
+            s_arch.write_bytes(other_aud.read_bytes())
+            with self.assertRaises(SummarizerError):
+                retranscribe_item(sdir, cfg, diarize="off")
+            s_arch.write_bytes(s_orig)
+
+            # 3. Offline retry after interrupted RSS ingest preserves .meta.json duration/fingerprint -> retranscribe + check --deep pass.
+            meta_p = sdir / smf["sources"][0]["metadata_file"]
+            meta_before = meta_p.read_bytes()
+            with patch.dict(os.environ, {"SUMMARIZER_ALLOW_PRIVATE_NET": "1"}):
+                with patch("summarizer.media.verify_archive", side_effect=SummarizerError("probe down")):
+                    with Item.open(sdir, readonly=False) as item:
+                        with self.assertRaises(Exception):
+                            acquire_media(item, cfg, source=str(aud), source_id=smf["sources"][0]["id"], audio_only=True)
+            self.assertEqual(meta_p.read_bytes(), meta_before)
+            fake_whisper = tmp / "whisper-cli"
+            fake_whisper.write_text(
+                f"#!{sys.executable}\n"
+                "import sys\nfrom pathlib import Path\n"
+                "args = sys.argv[1:]\n"
+                "Path(args[args.index('-of') + 1] + '.srt').write_text('1\\n00:00:00,000 --> 00:00:01,500\\nRecovered.\\n')\n"
+            )
+            fake_whisper.chmod(0o755)
+            model = tmp / "m.bin"; model.write_bytes(b"fake")
+            run_cli("transcribe", sdir, "--model", model, "--diarize", "off", env={**env, "PATH": str(tmp) + os.pathsep + os.environ["PATH"]})
+            self.assertEqual(run_cli("check", sdir, "--deep", env=env)["status"], "ok")
+
+            # 4. Per-source diarization artifact: two sources under one slug never overwrite each other.
+            d1_dir = ws / "summaries" / "two-diar"
+            d1_dir.mkdir(parents=True)
+            srt_a = tmp / "a.srt"; srt_a.write_text("1\n00:00:00,000 --> 00:00:01,500\nHi A.\n")
+            srt_b = tmp / "b.srt"; srt_b.write_text("1\n00:00:00,000 --> 00:00:01,500\nHi B.\n")
+            (d1_dir / "manifest.json").write_text(json.dumps({"version": 1, "kind": "podcast", "slug": "two-diar", "ready": False, "sources": [], "files": {}}))
+            fake_diar_a = tmp / "diar_a.json"; fake_diar_a.write_text('[{"start_ms":0,"end_ms":1500,"speaker":"Alice"}]')
+            fake_diar_b = tmp / "diar_b.json"; fake_diar_b.write_text('[{"start_ms":0,"end_ms":1500,"speaker":"Bob"}]')
+            from summarizer.asr import DiarizeSegment
+            with patch("summarizer.media.diarize_audio", return_value=[DiarizeSegment(0, 1500, "Alice")]):
+                with Item.open(d1_dir, readonly=False) as item:
+                    src_a = acquire_media(item, cfg, source=str(aud), source_id="ep-a", audio_only=True, subtitles=srt_a, diarize="sherpa-onnx")
+            with patch("summarizer.media.diarize_audio", return_value=[DiarizeSegment(0, 1500, "Bob")]):
+                with Item.open(d1_dir, readonly=False) as item:
+                    src_b = acquire_media(item, cfg, source=str(other_aud), source_id="ep-b", audio_only=True, subtitles=srt_b, diarize="sherpa-onnx")
+            self.assertNotEqual(src_a["diarization"], src_b["diarization"])
+            self.assertIn("Alice", (d1_dir / src_a["diarization"]).read_text())
+            self.assertIn("Bob", (d1_dir / src_b["diarization"]).read_text())
+            self.assertEqual(run_cli("check", d1_dir, "--deep", env=env)["status"], "ok")
+
+            # 5. CLI blocked JSON surfaces retained recovery backup notes.
+            vid = make_video(tmp / "cli_note.mkv", duration=2.0)
+            srt = tmp / "cli_note.srt"; srt.write_text("1\n00:00:00,000 --> 00:00:01,500\nSPEAKER_00: Hi.\n")
+            ing = run_cli("ingest", vid, "--workspace", ws, "--slug", "cli-note", "--subtitles", srt, env=env)
+            cdir = Path(ing["directory"])
+            c_arch = cdir / ing["archive"]
+            c_txt = cdir / ing["transcript"]
+            real_replace = os.replace
+
+            def fail_cli_restore(src_p, dst_p):
+                if Path(dst_p) == c_txt and Path(src_p).name.startswith(".tmp-"):
+                    raise OSError("txt fail")
+                if Path(dst_p) == c_arch and Path(src_p).name.startswith(".bak-"):
+                    raise OSError("arch restore fail")
+                return real_replace(src_p, dst_p)
+
+            buf = io.StringIO()
+            with patch("summarizer.media.os.replace", side_effect=fail_cli_restore), redirect_stdout(buf):
+                rc = cli_main(["speakers", str(cdir), "SPEAKER_00=Alice"])
+            self.assertEqual(rc, 1)
+            payload = json.loads(buf.getvalue())
+            self.assertIn("notes", payload)
+            self.assertIn("Retained recovery backup", payload["error"])
+
+            # 6. Dual-anchor heading followed by continuation in next spine file keeps full continuation for both TOC entries.
+            ep_cont = tmp / "dual_cont.epub"
+            with zipfile.ZipFile(ep_cont, "w") as zf:
+                zf.writestr("mimetype", "application/epub+zip")
+                zf.writestr("META-INF/container.xml", '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>')
+                zf.writestr("content.opf", '<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>DualCont</dc:title></metadata><manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/><item id="s1" href="s1.xhtml" media-type="application/xhtml+xml"/><item id="s2" href="s2.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="s1"/><itemref idref="s2"/></spine></package>')
+                zf.writestr("nav.xhtml", '<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body><nav epub:type="toc"><ol><li><a href="s1.xhtml#a">A</a></li><li><a href="s1.xhtml#b">B</a></li><li><a href="s2.xhtml#next">Next</a></li></ol></nav></body></html>')
+                zf.writestr("s1.xhtml", '<html><body><h1 id="a" name="b">Title</h1><p>Start part.</p></body></html>')
+                zf.writestr("s2.xhtml", '<html><body><p>Continued part.</p><h1 id="next">Next</h1><p>Next chapter body.</p></body></html>')
+            c1 = extract_epub_chapter(ep_cont, chapter=1)
+            c2 = extract_epub_chapter(ep_cont, chapter=2)
+            for res in (c1, c2):
+                self.assertIn("Start part", res["text"])
+                self.assertIn("Continued part", res["text"])
+                self.assertNotIn("Next chapter body", res["text"])

@@ -858,34 +858,40 @@ def extract_epub_chapter(
 
     entry = toc[selected_idx]
     start_sp = entry["spine_index"]
-    start_key = (start_sp, entry.get("fragment"))
-    next_entry = next(
-        (later for later in toc[selected_idx + 1 :] if (later["spine_index"], later.get("fragment")) != start_key),
-        None,
-    )
-    same_file_next = next_entry is not None and next_entry["spine_index"] == start_sp
-    end_candidates: list[str] | None = None
-    if same_file_next:
-        spine_slice = info["spine"][start_sp : start_sp + 1]
-        tail_frag = next_entry.get("fragment") if next_entry else None
-        end_candidates = [
-            later["fragment"]
-            for later in toc[selected_idx + 1 :]
-            if later["spine_index"] == start_sp and later.get("fragment") and later["fragment"] != entry.get("fragment")
-        ]
-    else:
-        next_sp_entry = next((later for later in toc[selected_idx + 1 :] if later["spine_index"] > start_sp), None)
-        end_sp = next_sp_entry["spine_index"] if next_sp_entry else len(info["spine"])
-        include_tail = next_sp_entry is not None and bool(next_sp_entry.get("fragment"))
-        spine_slice = info["spine"][start_sp : end_sp + (1 if include_tail else 0)]
-        tail_frag = next_sp_entry.get("fragment") if include_tail else None
-
     text_blocks: list[str] = []
     copied_images: list[Path] = []
     seen_imgs: set[str] = set()
     budget = [0]
     with zipfile.ZipFile(safe_path(epub_path), "r") as zf:
         names = set(zf.namelist())
+        same_spine_candidates = [
+            later["fragment"]
+            for later in toc[selected_idx + 1 :]
+            if later["spine_index"] == start_sp and later.get("fragment") and later["fragment"] != entry.get("fragment")
+        ]
+        end_candidates: list[str] | None = None
+        same_file_next = False
+        if same_spine_candidates and info["spine"][start_sp] in names:
+            start_html = _read_zip_member(zf, info["spine"][start_sp], budget=budget).decode("utf-8", errors="replace")
+            anchor_targets = {f for f in [entry.get("fragment"), *same_spine_candidates] if f}
+            ap = _AnchorOffsetParser(start_html, anchor_targets)
+            ap.feed(start_html)
+            ap.close()
+            start_pos = ap.offsets.get(entry.get("fragment"), 0) if entry.get("fragment") else 0
+            later_same_spine = [f for f in same_spine_candidates if (ap.offsets.get(f) is not None and ap.offsets[f] > start_pos)]
+            if later_same_spine:
+                same_file_next = True
+                end_candidates = later_same_spine
+        if same_file_next:
+            spine_slice = info["spine"][start_sp : start_sp + 1]
+            tail_frag = end_candidates[0] if end_candidates else None
+        else:
+            next_sp_entry = next((later for later in toc[selected_idx + 1 :] if later["spine_index"] > start_sp), None)
+            end_sp = next_sp_entry["spine_index"] if next_sp_entry else len(info["spine"])
+            include_tail = next_sp_entry is not None and bool(next_sp_entry.get("fragment"))
+            spine_slice = info["spine"][start_sp : end_sp + (1 if include_tail else 0)]
+            tail_frag = next_sp_entry.get("fragment") if include_tail else None
+
         for sp_idx, sp_href in enumerate(spine_slice):
             if sp_href not in names:
                 continue

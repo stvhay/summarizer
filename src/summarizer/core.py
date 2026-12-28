@@ -38,7 +38,7 @@ _SECRET_QUERY_KEYS = {
     "secret", "sig", "signature", "hmac",
     "hdnea", "hdnts", "hdntl", "sid", "sessid", "session", "sessionid", "jsessionid", "phpsessid",
     "pass", "passwd", "password", "passphrase", "passcode", "pwd", "pw",
-    "authorization", "bearer", "otp",
+    "authorization", "bearer", "otp", "oauth", "ticket", "samlresponse",
     "expires", "policy", "keypairid", "jwt", "credential", "credentials",
     "xamzsignature", "xamzcredential", "xamzsecuritytoken",
 }
@@ -47,22 +47,49 @@ _SECRET_KEY_SUBSTRINGS = (
     "authkey", "authcode", "subscriptionkey", "consumerkey", "accountkey", "licensekey",
     "sessionkey", "passwd", "password", "passphrase", "passcode", "credential",
     "amz", "goog", "hdnea", "hdnts", "hdntl", "hmac", "sessid", "sessionid", "jsessionid",
-    "authorization", "bearer",
+    "authorization", "bearer", "oauth", "ticket", "samlresponse",
 )
+_SECRET_WORD_TOKENS = {
+    "auth", "token", "secret", "sig", "signature", "hmac", "pass", "passwd",
+    "password", "passphrase", "passcode", "pwd", "pw", "oauth", "ticket",
+    "samlresponse", "jwt", "otp", "bearer", "apikey", "sessid", "sessionid",
+    "jsessionid", "hdnea", "hdnts", "hdntl", "credential", "credentials",
+    "authorization",
+}
 _ALLOWED_KEY_NAMES = {
     "sortkey", "groupkey", "hotkey", "primarykey", "foreignkey", "cachekey",
     "lookupkey", "searchkey", "partitionkey", "shardingkey", "monkey", "turkey",
     "donkey", "jockey", "hockey", "whiskey", "turnkey", "keyboard", "keyframe",
     "keyword", "primarykeys", "foreignkeys",
 }
-_ANGLE_URL_RE = re.compile(r"<((?:https?:[\\/]*(?=[A-Za-z0-9\[])|//)[^<>\r\n]+)>", re.IGNORECASE)
-_URL_SCAN_RE = re.compile(r"(?:https?:[\\/]*(?=[A-Za-z0-9\[])|(?<=[\(\[\s\"'=])//)[^\s<>\"`]+", re.IGNORECASE)
-_EMBEDDED_URL_RE = re.compile(r"https?:[\\/]*(?=[A-Za-z0-9\[])[^\s<>\"']+", re.IGNORECASE)
+_URL_START_RE = r"(?:https?:[\\/]+(?=[^\s<>\"`])|https?:(?=[A-Za-z0-9\[])|//(?=[^\s<>\"`]))"
+_ANGLE_URL_RE = re.compile(rf"<({_URL_START_RE}[^<>\r\n]+)>", re.IGNORECASE)
+_URL_SCAN_RE = re.compile(
+    r"(?:https?:[\\/]+(?=[^\s<>\"`])|https?:(?=[A-Za-z0-9\[])|(?<=[\(\[\s\"'=])//(?=[^\s<>\"`]))[^\s<>\"`]+",
+    re.IGNORECASE,
+)
+_EMBEDDED_URL_RE = re.compile(
+    r"(?:[a-z][a-z0-9+.-]*://(?=[^\s<>\"`])|https?:[\\/]+(?=[^\s<>\"`])|(?<=[\s=\"'/(])//(?=[^\s<>\"`]))[^\s<>\"`]+",
+    re.IGNORECASE,
+)
+_QUERY_STR_RE = re.compile(r"(?<=\S)\?[^\s<>\"`)\]]+")
 _HTML_ATTR_URL_RE = re.compile(r"""\b(?:href|src|cite|srcset|poster|action|formaction|data)\s*=\s*(?:"([^"]*)"|'([^']*)')""", re.IGNORECASE)
-_MD_TARGET_RE = re.compile(r"\]\(([^)]+)\)")
-_URL_CTX_BACKSTOP_RE = re.compile(r"[?&;#~][ \t]*([A-Za-z0-9_.%\\\[\]-]{1,64})=")
 _HTML_SEMICOLON_ENTITY_RE = re.compile(r"&(?:[A-Za-z][A-Za-z0-9]{1,31}|#\d{1,7}|#x[0-9a-fA-F]{1,6});")
 _MD_ESC_RE = re.compile(r"\\([!\"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~])")
+
+
+def _iter_md_targets(text: str):
+    pos = 0
+    while True:
+        idx = text.find("](", pos)
+        if idx == -1:
+            break
+        start = idx + 2
+        end = text.find(")", start)
+        if end == -1:
+            break
+        yield text[start:end]
+        pos = end + 1
 
 
 def _unescape_md(raw: str) -> str:
@@ -78,8 +105,13 @@ def _normalize_url_scheme(raw: str) -> str:
     m = re.match(r"^(https?):[\\/]*", text, re.IGNORECASE)
     if m:
         return f"{m.group(1).lower()}://{text[m.end():]}"
+    if text.startswith("\\\\"):
+        return f"https://{text[2:]}"
     if text.startswith("//"):
         return f"https:{text}"
+    m2 = re.match(r"^([a-z][a-z0-9+.-]*)://", text, re.IGNORECASE)
+    if m2:
+        return f"https://{text[m2.end():]}"
     return text
 
 
@@ -87,6 +119,9 @@ def _is_secret_query_key(key: str) -> bool:
     norm = unquote_plus(_unescape_md(_unescape_html_entities(key))).strip().lower()
     if "%" in norm:
         norm = unquote_plus(norm).strip().lower()
+    for word in re.findall(r"[a-z0-9]+", norm):
+        if word in _SECRET_WORD_TOKENS:
+            return True
     compact_full = re.sub(r"[^a-z0-9]+", "", norm)
     tokens = [compact_full] if compact_full else []
     for part in re.findall(r"[a-z0-9_-]+", norm):
@@ -120,6 +155,10 @@ def _blob_has_secret(raw: str, _depth: int = 0) -> bool:
         if cur in seen:
             break
         seen.add(cur)
+        stripped_cur = cur.strip()
+        if _depth < 2 and stripped_cur != raw.strip() and re.match(r"^(?:[a-z][a-z0-9+.-]*://|//|\\\\)", stripped_cur, re.IGNORECASE):
+            if is_secret_url(stripped_cur, _depth=_depth + 1):
+                return True
         if _depth < 2:
             for emb in _EMBEDDED_URL_RE.findall(cur):
                 if emb != raw and is_secret_url(emb, _depth=_depth + 1):
@@ -365,9 +404,9 @@ def find_secret_urls(text: str) -> list[str]:
             candidate = _trim_url_candidate(raw_match)
             if is_secret_url(candidate) and candidate not in found:
                 found.append(candidate)
-        for md_match in _MD_TARGET_RE.findall(view):
+        for md_match in _iter_md_targets(view):
             collapsed = re.sub(r"[\r\n\t]+", "", md_match).strip().split()[0] if md_match.strip() else ""
-            if collapsed and re.match(r"^(?:https?:[\\/]*(?=[A-Za-z0-9\[])|//)", collapsed, re.IGNORECASE):
+            if collapsed and re.match(rf"^{_URL_START_RE}", collapsed, re.IGNORECASE):
                 if is_secret_url(collapsed) and collapsed not in found:
                     found.append(collapsed)
         for attr_match in _HTML_ATTR_URL_RE.finditer(view):
@@ -376,16 +415,17 @@ def find_secret_urls(text: str) -> list[str]:
             attr_name = attr_match.group(0).split("=", 1)[0].strip().lower()
             parts = (p.strip().split()[0] for p in collapsed.split(",") if p.strip()) if attr_name == "srcset" else (collapsed,)
             for part in parts:
-                if re.match(r"^(?:https?:[\\/]*(?=[A-Za-z0-9\[])|//)", part, re.IGNORECASE):
+                if re.match(rf"^{_URL_START_RE}", part, re.IGNORECASE):
                     if is_secret_url(part) and part not in found:
                         found.append(part)
-        for line in view.splitlines():
-            if re.search(r"(?:https?:|//|\]\()", line, re.IGNORECASE):
-                for key in _URL_CTX_BACKSTOP_RE.findall(line):
-                    if _is_secret_query_key(key):
-                        if "<secret-parameter>" not in found:
-                            found.append("<secret-parameter>")
-                        break
+                elif ("?" in part or ";" in part) and _blob_has_secret(part):
+                    if "<secret-parameter>" not in found:
+                        found.append("<secret-parameter>")
+        for q_match in _QUERY_STR_RE.findall(view):
+            if _blob_has_secret(q_match[1:]):
+                if "<secret-parameter>" not in found:
+                    found.append("<secret-parameter>")
+                break
     return found
 
 

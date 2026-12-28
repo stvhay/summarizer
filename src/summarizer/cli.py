@@ -220,7 +220,14 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(res))
         return 0
     except (OSError, ValueError, KeyError, TypeError, ET.ParseError, SummarizerError) as exc:
-        print(json.dumps({"status": "blocked", "error": str(exc)}))
+        notes = list(getattr(exc, "__notes__", []))
+        payload: dict[str, object] = {
+            "status": "blocked",
+            "error": f"{exc} ({'; '.join(notes)})" if notes else str(exc),
+        }
+        if notes:
+            payload["notes"] = notes
+        print(json.dumps(payload))
         return 1
 
 

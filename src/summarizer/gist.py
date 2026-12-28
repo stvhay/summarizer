@@ -11,6 +11,7 @@ import tempfile
 from urllib.parse import unquote
 
 from .core import (
+    SummarizerError,
     atomic_write_text,
     contained_path,
     find_secret_urls,
@@ -102,6 +103,14 @@ def _safe_local_label(raw: str) -> str:
     return raw.partition("#")[0]
 
 
+def _resolve_gist_target(src_dir: Path, note_rel_dir: Path, target: str) -> Path:
+    unquoted = unquote(target.partition("#")[0])
+    try:
+        return contained_path(src_dir, os.path.normpath((note_rel_dir / unquoted).as_posix()))
+    except SummarizerError:
+        raise SummarizerError(f"Path escapes item directory: {_safe_local_label(target)}") from None
+
+
 def adapt_for_gist(md_path: Path, source_dir: Path) -> tuple[str, list[Path], str]:
     """Validate and convert YAML/legacy note to Gist Markdown with flat images and sanitized URLs."""
     src_dir = safe_path(source_dir)
@@ -182,12 +191,12 @@ def adapt_for_gist(md_path: Path, source_dir: Path) -> tuple[str, list[Path], st
             unquoted = unquote(target.partition("#")[0])
             raw_rel = Path(unquoted)
             require(not raw_rel.is_absolute(), f"Refused absolute local path in Gist publish: {_safe_local_label(target)}")
-            resolved = contained_path(src_dir, os.path.normpath((note_rel_dir / raw_rel).as_posix()))
+            resolved = _resolve_gist_target(src_dir, note_rel_dir, target)
             if not resolved.exists():
                 if bang == "!":
                     raise ValueError(f"Missing referenced image for Gist: {_safe_local_label(target)}")
                 continue
-            require(resolved.is_file(), f"Non-file target refused for Gist: {unquoted}")
+            require(resolved.is_file(), f"Non-file target refused for Gist: {_safe_local_label(target)}")
             require(
                 resolved.suffix.lower() in GIST_IMAGE_EXTS,
                 f"Refusing to upload non-image file to Gist: {resolved.name}",
@@ -209,7 +218,7 @@ def _rewrite_images(markdown: str, note_dir: Path, src_dir: Path, user: str, gis
         if target.startswith(("http://", "https://", "#", "mailto:")):
             return match.group(0)
         unquoted = unquote(target.partition("#")[0])
-        resolved = contained_path(src_dir, os.path.normpath((note_rel_dir / unquoted).as_posix()))
+        resolved = _resolve_gist_target(src_dir, note_rel_dir, target)
         name = by_path.get(resolved)
         if not name:
             return match.group(0)
