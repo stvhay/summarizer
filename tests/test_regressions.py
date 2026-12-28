@@ -48,7 +48,7 @@ from summarizer.subtitles import (
     parse_vtt,
     validate_speaker_name,
 )
-from summarizer.visuals import optimize_images
+from summarizer.visuals import crop_region, optimize_images
 from summarizer.asr import DiarizeSegment, align_speakers
 
 
@@ -1087,6 +1087,7 @@ class RegressionsTest(unittest.TestCase):
                         _finalize_media_transcript(
                             item, arch, [Cue(0, 1500, "Updated.", "NEW")],
                             ident=ing["id"], out_dir=rdir, staged_diar=staged_diar,
+                            diar_out=diar_file,
                             on_commit=lambda *_: item.save(),
                         )
             self.assertEqual(diar_file.read_bytes(), orig_diar)
@@ -1449,3 +1450,196 @@ class RegressionsTest(unittest.TestCase):
                 self.assertIn("Start part", res["text"])
                 self.assertIn("Continued part", res["text"])
                 self.assertNotIn("Next chapter body", res["text"])
+
+    def test_round7_security_url_lines_nested_anyscheme_perf_and_false_positives(self) -> None:
+        import time
+
+        # Performance: 40k query URL and 20k data: URI must stay linear in both Gist scan and sanitize_public_url.
+        long_q = "https://e.com/a?x=" + ("a" * 40000)
+        t0 = time.monotonic()
+        self.assertEqual(sanitize_public_url(long_q), long_q)
+        self.assertLess(time.monotonic() - t0, 0.5)
+
+        for nested in (
+            "https://e.com/l?next=https:u:SECRET@e.com/a",
+            "https://e.com/l?next=https%3Au%3ASECRET%40e.com",
+            "https://e.com/l/https:u:SECRET@e.com",
+        ):
+            san = sanitize_public_url(nested)
+            self.assertNotIn("SECRET", san or "")
+
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw).resolve()
+            gdir = tmp / "gist-r7"
+            gdir.mkdir()
+
+            big_note = gdir / "big_ok.md"
+            big_note.write_text("# T\n\n" + long_q + '\n<img src="data:image/png;base64,' + ("A" * 20000) + '">\n')
+            t1 = time.monotonic()
+            adapt_for_gist(big_note, gdir)
+            self.assertLess(time.monotonic() - t1, 0.5)
+
+            secret_cases = [
+                ("curl_angle.md", "SECRET", "```\ncurl https://e.com/v1/u?user=<id>&api_key=SECRET\n```\n"),
+                ("curl_quote.md", "SECRET", "curl 'https://e.com/v1?q=\"a b\"&api_key=SECRET'\n"),
+                ("md_space_q.md", "SECRET", "[x](https://e.com/s?q=a b&token=SECRET)\n"),
+                ("amp_space.md", "SECRET", "https://e.com/a?a=1& token=SECRET\n"),
+                ("append_tok.md", "SECRET", "See https://e.com/a and append `&token=SECRET`\n"),
+                ("rel_amp_md.md", "SECRET", "[x](cb/a&token=SECRET)\n"),
+                ("nest_https1.md", "SECRET", "https://e.com/l?next=https:u:SECRET@e.com/a\n"),
+                ("nest_https2.md", "SECRET", "https://e.com/l?next=https%3Au%3ASECRET%40e.com\n"),
+                ("nest_https3.md", "SECRET", "https://e.com/l/https:u:SECRET@e.com\n"),
+                ("www_arr.md", "SECRET", "www.e.com/a?x[]=1&token=SECRET\n"),
+                ("www_paren.md", "SECRET", "www.e.com/a?x=(1)&token=SECRET\n"),
+                ("href_frag.md", "SECRET", '<a href="/cb#access_token=SECRET">cb</a>\n'),
+                ("ref_frag.md", "SECRET", "[a]: /cb#access_token=SECRET\n"),
+                ("www_jsess.md", "SECRET", "www.e.com/a;jsessionid=SECRET\n"),
+                ("www_encq.md", "SECRET", "www.e.com/a%3Ftoken%3DSECRET\n"),
+                ("pg_cred.md", "SECRET", "postgres://app:SECRET@db.e.com/x\n"),
+                ("ssh_cred.md", "SECRET", "ssh://u:SECRET@e.com/a\n"),
+                ("ftp_cred.md", "SECRET", "[x](ftp://u:SECRET@e.com/a)\n"),
+                ("redis_cred.md", "SECRET", "redis://:SECRET@h:6379\n"),
+                ("camel_pass.md", "SECRET", "https://e.com/a?userPass=SECRET\n"),
+                ("camel_pwd.md", "SECRET", "https://e.com/a?dbPwd=SECRET\n"),
+                ("camel_auth.md", "SECRET", "https://e.com/a?myAuth=SECRET\n"),
+                ("camel_sig.md", "SECRET", "https://e.com/a?privateSig=SECRET\n"),
+                ("xauth.md", "SECRET", "https://e.com/a?xauth=SECRET\n"),
+                ("pass2.md", "SECRET", "https://e.com/a?user_pass2=SECRET\n"),
+                ("my_sess.md", "SECRET", "https://e.com/a?my_session=SECRET\n"),
+                ("my_sid.md", "SECRET", "https://e.com/a?my_sid=SECRET\n"),
+                ("noslash_sym.md", "SECRET", "https:$oauth:SECRET@e.com\n"),
+                ("nest_bslash.md", "SECRET", "https://e.com/a?next=\\\\u:SECRET@e.com\n"),
+                ("nest_mixslash.md", "SECRET", "https://e.com/a?next=/\\u:SECRET@e.com\n"),
+                ("comma_proto.md", "SECRET", "https://e.com/a?a=x,//u:SECRET@e.com\n"),
+                ("code_proto.md", "SECRET", "`//u:SECRET@e.com/a`\n"),
+            ]
+            for fname, secret_val, body in secret_cases:
+                note = gdir / fname
+                note.write_text("# T\n\n" + body)
+                with self.assertRaises((SummarizerError, ValueError), msg=fname) as ctx:
+                    adapt_for_gist(note, gdir)
+                self.assertNotIn(secret_val, str(ctx.exception), fname)
+
+            ok_cases = [
+                ("fp1.md", "Really?token=5\n"),
+                ("fp2.md", "opt?.token=5\n"),
+                ("fp3.md", "foo?key=val\n"),
+                ("fp4.md", "https://e.com/a?tickets=5\n"),
+                ("fp5.md", "https://e.com/a?boarding-pass=1\n"),
+                ("fp6.md", "https://e.com/a?basic-auth=on\n"),
+                ("fp7.md", "Use `int x;key=5`; see https://e.com/a\n"),
+            ]
+            for fname, body in ok_cases:
+                note = gdir / fname
+                note.write_text("# T\n\n" + body)
+                adapt_for_gist(note, gdir)
+
+    def test_round7_media_meta_collision_pending_archive_rollback_and_single_fingerprint(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw).resolve()
+            ws = tmp / "local"
+            env = {"SUMMARIZER_CONFIG": str(tmp / "cfg.toml"), "SUMMARIZER_ALLOW_PRIVATE_NET": "1"}
+            cfg = load_config()
+
+            # 1. Pre-existing unrecorded .meta.json must be refused without deleting or modifying it.
+            mcol_dir = ws / "summaries" / "meta-col"
+            mcol_dir.mkdir(parents=True)
+            (mcol_dir / "manifest.json").write_text(json.dumps({"version": 1, "kind": "podcast", "slug": "meta-col", "ready": False, "sources": [], "files": {}}))
+            existing_meta = mcol_dir / "ep-col.meta.json"
+            existing_meta.write_text('{"keep": true}\n')
+            orig_meta = existing_meta.read_bytes()
+            aud = make_audio(tmp / "mcol.mp3", duration=2.0)
+            with Item.open(mcol_dir, readonly=False) as item:
+                with self.assertRaises(SummarizerError):
+                    acquire_media(item, cfg, source=str(aud), source_id="ep-col", audio_only=True)
+            self.assertEqual(existing_meta.read_bytes(), orig_meta)
+
+            # 2. Verified pending RSS episode with new chapters + failed item.save() rolls back archive, meta, and manifest.
+            site = tmp / "rss-rb"; site.mkdir()
+            make_audio(site / "ep.mp3", duration=2.0)
+            (site / "ch.json").write_text(json.dumps({"version": "1.2.0", "chapters": [{"startTime": 0, "title": "Intro"}]}))
+            with patch.dict(os.environ, {"SUMMARIZER_ALLOW_PRIVATE_NET": "1"}):
+                with LocalServer(site) as srv:
+                    rb_dir = ws / "summaries" / "rss-ch-rb"
+                    rb_dir.mkdir(parents=True)
+                    (rb_dir / "manifest.json").write_text(json.dumps({"version": 1, "kind": "podcast", "slug": "rss-ch-rb", "ready": False, "sources": [], "files": {}}))
+                    feed_url = f"{srv.url}/feed.xml"
+                    ep_no_ch = {"title": "E", "guid": "ep1", "audio_url": f"{srv.url}/ep.mp3"}
+                    with Item.open(rb_dir, readonly=False) as item:
+                        with self.assertRaises((SummarizerError, OSError)):
+                            acquire_media(item, cfg, source=feed_url, audio_only=True, feed_episode=ep_no_ch, subtitles=tmp / "missing.srt")
+                    mf_path = rb_dir / "manifest.json"
+                    orig_mf = mf_path.read_text()
+                    src0 = json.loads(orig_mf)["sources"][0]
+                    arch_p = rb_dir / src0["archive"]
+                    meta_p = rb_dir / src0["metadata_file"]
+                    orig_arch = arch_p.read_bytes()
+                    orig_meta_b = meta_p.read_bytes()
+
+                    ep_with_ch = {**ep_no_ch, "chapters_url": f"{srv.url}/ch.json"}
+                    with patch.object(Item, "save", side_effect=OSError("save fail")):
+                        with Item.open(rb_dir, readonly=False) as item:
+                            with self.assertRaises(OSError):
+                                acquire_media(item, cfg, source=feed_url, audio_only=True, feed_episode=ep_with_ch, subtitles=tmp / "missing.srt")
+                    self.assertEqual(arch_p.read_bytes(), orig_arch)
+                    self.assertEqual(meta_p.read_bytes(), orig_meta_b)
+                    self.assertEqual(mf_path.read_text(), orig_mf)
+
+                    # Offline retry via retranscribe still passes because the previous archive fingerprint stayed intact!
+                    fake_whisper = tmp / "whisper-cli"
+                    fake_whisper.write_text(
+                        f"#!{sys.executable}\n"
+                        "import sys\nfrom pathlib import Path\n"
+                        "args = sys.argv[1:]\n"
+                        "Path(args[args.index('-of') + 1] + '.srt').write_text('1\\n00:00:00,000 --> 00:00:01,500\\nRecovered.\\n')\n"
+                    )
+                    fake_whisper.chmod(0o755)
+                    model = tmp / "m.bin"; model.write_bytes(b"fake")
+                    run_cli("transcribe", rb_dir, "--model", model, "--diarize", "off", env={**env, "PATH": str(tmp) + os.pathsep + os.environ["PATH"]})
+                    self.assertEqual(run_cli("check", rb_dir, "--deep", env=env)["status"], "ok")
+
+            # 3. Single authoritative archive fingerprint stays consistent across speakers and talks (no redundant archive_sha256).
+            vid = make_video(tmp / "sfp.mkv", duration=3.0)
+            srt = tmp / "sfp.srt"; srt.write_text("1\n00:00:00,000 --> 00:00:01,500\nSPEAKER_00: Hello.\n")
+            ing = run_cli("ingest", vid, "--workspace", ws, "--slug", "single-fp", "--subtitles", srt, env=env)
+            sdir = Path(ing["directory"])
+            run_cli("speakers", sdir, "SPEAKER_00=Alice", env=env)
+            mf_after = json.loads((sdir / "manifest.json").read_text())
+            self.assertNotIn("archive_sha256", mf_after["sources"][0])
+            self.assertEqual(run_cli("check", sdir, "--deep", env=env)["status"], "ok")
+
+    def test_round7_visuals_mode_crop_hardlink_and_epub_budget(self) -> None:
+        import summarizer.docs as docs_mod
+
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw).resolve()
+            d_out = tmp / "out"; d_out.mkdir()
+            src = make_image(tmp / "src.png", color="green", size="32x32")
+            outs = optimize_images([src], d_out, names=["mode_check.png"])
+            u = os.umask(0o022)
+            os.umask(u)
+            expected_mode = 0o666 & ~u
+            self.assertEqual(stat.S_IMODE(outs[0].stat().st_mode), expected_mode)
+
+            # crop_region to a hard-linked file must not modify the outside linked file.
+            outside = tmp / "outside_crop.png"
+            make_image(outside, color="red", size="32x32")
+            orig_outside = outside.read_bytes()
+            linked = d_out / "crop_dest.png"
+            os.link(outside, linked)
+            crop_region(src, linked, box="0,0,16,16")
+            self.assertEqual(outside.read_bytes(), orig_outside)
+
+            # EPUB dual-anchor chapter near byte budget succeeds without double-counting the first XHTML member.
+            body_html = '<html><body><h1 id="a" name="b">Title</h1><p>' + ("x" * 700) + '</p></body></html>'
+            ep = tmp / "budget.epub"
+            with zipfile.ZipFile(ep, "w") as zf:
+                zf.writestr("mimetype", "application/epub+zip")
+                zf.writestr("META-INF/container.xml", '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>')
+                zf.writestr("content.opf", '<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Bud</dc:title></metadata><manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/><item id="s1" href="s1.xhtml" media-type="application/xhtml+xml"/><item id="s2" href="s2.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="s1"/><itemref idref="s2"/></spine></package>')
+                zf.writestr("nav.xhtml", '<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body><nav epub:type="toc"><ol><li><a href="s1.xhtml#a">A</a></li><li><a href="s1.xhtml#b">B</a></li><li><a href="s2.xhtml">S2</a></li></ol></nav></body></html>')
+                zf.writestr("s1.xhtml", body_html)
+                zf.writestr("s2.xhtml", "<html><body><p>Next.</p></body></html>")
+            with patch.object(docs_mod, "_EPUB_TOTAL_MAX_BYTES", 2000):
+                ch1 = extract_epub_chapter(ep, chapter=1)
+                self.assertIn("x" * 100, ch1["text"])

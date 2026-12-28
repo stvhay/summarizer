@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 
@@ -236,6 +237,16 @@ def build_montage(
     return sheets
 
 
+def _apply_dest_mode(tmp_path: Path, dest: Path) -> None:
+    if dest.exists():
+        mode = stat.S_IMODE(dest.stat().st_mode)
+    else:
+        u = os.umask(0o022)
+        os.umask(u)
+        mode = 0o666 & ~u
+    os.chmod(tmp_path, mode)
+
+
 def crop_region(
     src_img: Path,
     dest_img: Path,
@@ -244,7 +255,7 @@ def crop_region(
     max_width: int = 1280,
     log: Path | None = None,
 ) -> Path:
-    """Crop an x,y,w,h pixel region, strip metadata, and resize into dest_img."""
+    """Crop an x,y,w,h pixel region, strip metadata, and atomically write dest_img."""
     match = re.fullmatch(r"\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*", box)
     require(match is not None, "Invalid --box; expected x,y,w,h in pixels")
     assert match is not None
@@ -254,11 +265,19 @@ def crop_region(
     require(src.is_file(), f"Source image not found: {src}")
     dest = safe_path(dest_img)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    if shutil.which("magick"):
-        run_cmd(["magick", src, "-crop", f"{w}x{h}+{x}+{y}", "+repage", "-strip", "-resize", f"{max_width}x>", dest], log=log)
-    else:
-        run_cmd([*FFMPEG_FORCE, "-i", src, "-vf", f"crop={w}:{h}:{x}:{y},scale='min({max_width},iw)':-2", dest], log=log)
-    require(dest.is_file() and dest.stat().st_size > 0, f"Crop failed: {dest}")
+    fd, tmp_name = tempfile.mkstemp(dir=dest.parent, prefix=".tmp-crop-", suffix=dest.suffix)
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        if shutil.which("magick"):
+            run_cmd(["magick", src, "-crop", f"{w}x{h}+{x}+{y}", "+repage", "-strip", "-resize", f"{max_width}x>", tmp_path], log=log)
+        else:
+            run_cmd([*FFMPEG_FORCE, "-i", src, "-vf", f"crop={w}:{h}:{x}:{y},scale='min({max_width},iw)':-2", tmp_path], log=log)
+        require(tmp_path.is_file() and tmp_path.stat().st_size > 0, f"Crop failed: {dest}")
+        _apply_dest_mode(tmp_path, dest)
+        os.replace(tmp_path, dest)
+    finally:
+        tmp_path.unlink(missing_ok=True)
     return dest
 
 
@@ -332,6 +351,7 @@ def optimize_images(
             else:
                 run_cmd([*FFMPEG_FORCE, "-i", src_path, "-vf", f"scale='min({max_width},iw)':-2", "-q:v", "2", tmp_path], log=log)
             require(tmp_path.is_file() and tmp_path.stat().st_size > 0, f"Failed optimizing image: {dest}")
+            _apply_dest_mode(tmp_path, dest)
             os.replace(tmp_path, dest)
         finally:
             tmp_path.unlink(missing_ok=True)

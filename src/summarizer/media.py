@@ -516,6 +516,16 @@ def _select_text_track(streams: list[dict], *, language: str, subtitle_stream: i
     return tracks
 
 
+def _recorded_sha256(item: Item, rel_path: str | None) -> str | None:
+    if not rel_path:
+        return None
+    rec = item.data.get("files", {}).get(rel_path)
+    if isinstance(rec, dict):
+        sha = rec.get("sha256")
+        return sha if isinstance(sha, str) and sha else None
+    return rec if isinstance(rec, str) and rec else None
+
+
 def canonical_source_digest(source: str) -> str:
     """Compute a stable SHA-256 prefix for HTTP(S) URLs or normalized local file paths."""
     if is_http_url(source):
@@ -784,11 +794,13 @@ def acquire_media(
                 preextracted_cues = parse_srt(emb_srt.read_text(encoding="utf-8-sig"))
 
     archive = out_dir / f"{ident}{ext}"
-    # Refuse reusing an unrecorded archive file; never delete an existing archive until a replacement verifies.
+    meta_path = out_dir / f"{ident}.meta.json"
+    # Refuse reusing unrecorded archive or metadata files; never delete pre-existing artifacts.
     require(not (existing is None and archive.exists()), f"Unrecorded archive already exists for source ID '{ident}': {archive}")
+    require(not (existing is None and meta_path.exists()), f"Unrecorded metadata already exists for source ID '{ident}': {meta_path}")
     need_acquire = not archive.is_file()
     if archive.is_file() and existing is not None and existing.get("ready") is False:
-        recorded_sha = existing.get("archive_sha256")
+        recorded_sha = _recorded_sha256(item, existing.get("archive"))
         if existing.get("archive_verified") is True and recorded_sha:
             try:
                 if sha256_file(archive) == recorded_sha:
@@ -800,12 +812,13 @@ def acquire_media(
                 need_acquire = True
         else:
             need_acquire = True
-    meta_path = out_dir / f"{ident}.meta.json"
     stored_source = (sanitize_public_url(feed_episode.get("link")) or f"podcast:{ident}") if feed_episode is not None else (sanitize_public_url(source) if remote else source)
     if existing is None:
         prev_data_init = copy.deepcopy(item.data)
+        created_meta = False
         try:
             atomic_write_json(meta_path, compact_metadata(raw_meta))
+            created_meta = True
             item.record(meta_path)
             item.upsert_source({
                 "id": ident,
@@ -817,21 +830,25 @@ def acquire_media(
                 "source_sha256": src_sha256,
                 "archive": item.rel(archive),
                 "archive_verified": False,
-                "archive_sha256": None,
                 "metadata_file": item.rel(meta_path),
                 "ready": False,
             })
             item.save()
         except BaseException:
-            meta_path.unlink(missing_ok=True)
+            if created_meta:
+                meta_path.unlink(missing_ok=True)
             item.data = prev_data_init
             raise
 
-    if need_acquire:
-        tmp_archive = out_dir / f".tmp-acq-{ident}{ext}"
-        for stale in out_dir.glob(f".tmp-acq-{ident}.*"):
-            stale.unlink(missing_ok=True)
-        try:
+    tmp_archive = out_dir / f".tmp-acq-{ident}{ext}"
+    staged_archive: Path | None = None
+    bak_arch: Path | None = None
+    arch_bak_created = False
+    arch_unrestored = False
+    try:
+        if need_acquire:
+            for stale in out_dir.glob(f".tmp-acq-{ident}.*"):
+                stale.unlink(missing_ok=True)
             if feed_episode is not None or (remote and audio_only and urlparse(audio_url).path.lower().endswith(tuple(AUDIO_EXTS))):
                 enc_ext = Path(urlparse(audio_url).path).suffix.lower()
                 require(enc_ext not in _BLOCKED_ENCLOSURE_EXTS, f"Refused non-audio podcast enclosure extension: {enc_ext}")
@@ -866,66 +883,88 @@ def acquire_media(
                         cmd.extend(["-map", f"0:{stream['index']}"])
                     cmd.extend(["-map_metadata", "0", "-map_chapters", "0", "-c", "copy", tmp_archive])
                 run_cmd(cmd, log=item.log)
-            cand_info = verify_archive(tmp_archive, no_subtitles=True, audio_only=audio_only, log=item.log)
-            cand_dur_raw = cand_info.get("format", {}).get("duration")
-            require(cand_dur_raw is not None, "Invalid archive duration")
-            cand_duration = float(cand_dur_raw)
-            require(math.isfinite(cand_duration) and cand_duration > 0, "Invalid archive duration")
+            info = verify_archive(tmp_archive, no_subtitles=True, audio_only=audio_only, log=item.log)
             if not remote and feed_episode is None:
                 same_media(Path(source), tmp_archive, acquisition=True, audio_only=audio_only, deep=True)
-            os.replace(tmp_archive, archive)
-        finally:
-            for stale in out_dir.glob(f".tmp-acq-{ident}.*"):
-                stale.unlink(missing_ok=True)
+            staged_archive = tmp_archive
+        else:
+            info = verify_archive(archive, no_subtitles=True, audio_only=audio_only, log=item.log)
+            if not remote and feed_episode is None:
+                same_media(Path(source), archive, acquisition=True, audio_only=audio_only, deep=True)
 
-    info = verify_archive(archive, no_subtitles=True, audio_only=audio_only, log=item.log)
-    if not remote and feed_episode is None:
-        same_media(Path(source), archive, acquisition=True, audio_only=audio_only, deep=True)
-    duration_raw = info.get("format", {}).get("duration")
-    require(duration_raw is not None, "Invalid archive duration")
-    duration = float(duration_raw)
-    require(math.isfinite(duration) and duration > 0, "Invalid archive duration")
-    raw_meta["duration"] = duration
+        duration_raw = info.get("format", {}).get("duration")
+        require(duration_raw is not None, "Invalid archive duration")
+        duration = float(duration_raw)
+        require(math.isfinite(duration) and duration > 0, "Invalid archive duration")
+        raw_meta["duration"] = duration
 
-    if feed_episode and feed_episode.get("chapters_url"):
+        if feed_episode and feed_episode.get("chapters_url"):
+            try:
+                chapters_json = json.loads(fetch_text(feed_episode["chapters_url"])[0])
+                raw_ch = chapters_json.get("chapters") or []
+                norm_ch = []
+                for idx, ch in enumerate(raw_ch):
+                    s_sec = float(ch.get("startTime", 0))
+                    e_sec = float(raw_ch[idx + 1].get("startTime", duration)) if idx + 1 < len(raw_ch) else duration
+                    norm_ch.append({"title": str(ch.get("title") or f"Chapter {idx + 1}"), "start_sec": max(0.0, s_sec), "end_sec": max(s_sec + 0.001, e_sec)})
+                if norm_ch:
+                    if staged_archive is None:
+                        shutil.copy2(archive, tmp_archive)
+                        staged_archive = tmp_archive
+                    embed_chapters(staged_archive, norm_ch, log=item.log)
+                    verify_archive(staged_archive, no_subtitles=True, audio_only=audio_only, log=item.log)
+            except Exception as exc:
+                item.add_warning(f"Podcast chapters skipped: {exc}")
+
+        # Atomically promote staged archive/chapters + finalized metadata + manifest record together.
+        meta_existed = meta_path.is_file()
+        prev_meta_bytes = meta_path.read_bytes() if meta_existed else None
+        arch_existed = archive.is_file()
+        prev_data_meta = copy.deepcopy(item.data)
         try:
-            chapters_json = json.loads(fetch_text(feed_episode["chapters_url"])[0])
-            raw_ch = chapters_json.get("chapters") or []
-            norm_ch = []
-            for idx, ch in enumerate(raw_ch):
-                s_sec = float(ch.get("startTime", 0))
-                e_sec = float(raw_ch[idx + 1].get("startTime", duration)) if idx + 1 < len(raw_ch) else duration
-                norm_ch.append({"title": str(ch.get("title") or f"Chapter {idx + 1}"), "start_sec": max(0.0, s_sec), "end_sec": max(s_sec + 0.001, e_sec)})
-            if norm_ch:
-                embed_chapters(archive, norm_ch, log=item.log)
-        except Exception as exc:
-            item.add_warning(f"Podcast chapters skipped: {exc}")
-
-    # Atomically commit finalized pending metadata + verified archive fingerprint before transcription.
-    archive_sha256 = sha256_file(archive)
-    meta_existed = meta_path.is_file()
-    prev_meta_bytes = meta_path.read_bytes() if meta_existed else None
-    prev_data_meta = copy.deepcopy(item.data)
-    try:
-        atomic_write_json(meta_path, compact_metadata(raw_meta))
-        item.record(meta_path)
-        pending = item.find_source(source_id=ident)
-        if pending is not None:
-            pending.update(
-                archive_verified=True,
-                archive=item.rel(archive),
-                archive_sha256=archive_sha256,
-                duration=duration,
-                metadata_file=item.rel(meta_path),
-            )
-        item.save()
-    except BaseException:
-        if meta_existed and prev_meta_bytes is not None:
-            atomic_write_bytes(meta_path, prev_meta_bytes)
-        elif not meta_existed:
-            meta_path.unlink(missing_ok=True)
-        item.data = prev_data_meta
-        raise
+            if staged_archive is not None:
+                if arch_existed:
+                    bak_arch = out_dir / f".bak-acq-{ident}-{uuid.uuid4().hex[:8]}{ext}"
+                    try:
+                        os.link(archive, bak_arch)
+                    except OSError:
+                        shutil.copy2(archive, bak_arch)
+                    arch_bak_created = True
+                os.replace(staged_archive, archive)
+                staged_archive = None
+            atomic_write_json(meta_path, compact_metadata(raw_meta))
+            item.record(meta_path)
+            item.record(archive)
+            pending = item.find_source(source_id=ident)
+            if pending is not None:
+                pending.update(
+                    archive_verified=True,
+                    archive=item.rel(archive),
+                    duration=duration,
+                    metadata_file=item.rel(meta_path),
+                )
+            item.save()
+        except BaseException as exc:
+            if arch_bak_created and bak_arch is not None:
+                arch_unrestored = True
+                try:
+                    os.replace(bak_arch, archive)
+                    arch_unrestored = False
+                except OSError:
+                    exc.add_note(f"Retained recovery backup: {bak_arch}")
+            elif not arch_existed and bak_arch is None:
+                archive.unlink(missing_ok=True)
+            if meta_existed and prev_meta_bytes is not None:
+                atomic_write_bytes(meta_path, prev_meta_bytes)
+            elif not meta_existed:
+                meta_path.unlink(missing_ok=True)
+            item.data = prev_data_meta
+            raise
+    finally:
+        for stale in out_dir.glob(f".tmp-acq-{ident}.*"):
+            stale.unlink(missing_ok=True)
+        if arch_bak_created and bak_arch is not None and not arch_unrestored:
+            bak_arch.unlink(missing_ok=True)
 
     # Record clean public source reference (never raw feed URL with tokens).
     if skip_transcript:
@@ -1034,7 +1073,6 @@ def acquire_media(
             "duration": duration,
             "archive": item.rel(archive),
             "archive_verified": True,
-            "archive_sha256": sha256_file(archive),
             "subtitles": item.rel(srt_out),
             "subtitle_index": sub_index,
             "transcript": item.rel(txt_out),
@@ -1094,12 +1132,13 @@ def retranscribe_item(
         ident = src["id"]
         archive = item.resolve(src["archive"])
         if src.get("ready") is False:
+            recorded_sha = _recorded_sha256(item, src["archive"])
             require(
-                src.get("archive_verified") is True and bool(src.get("archive_sha256")),
+                src.get("archive_verified") is True and bool(recorded_sha),
                 f"Cannot complete unverified pending source '{ident}'; re-run ingest or add first",
             )
             require(
-                archive.is_file() and sha256_file(archive) == src["archive_sha256"],
+                archive.is_file() and sha256_file(archive) == recorded_sha,
                 f"Pending archive fingerprint mismatch for source '{ident}'; re-run ingest or add first",
             )
         out_dir = archive.parent
@@ -1149,7 +1188,6 @@ def retranscribe_item(
                 speakers=speakers,
                 word_count=len(txt_out.read_text(encoding="utf-8").split()),
                 archive_verified=True,
-                archive_sha256=sha256_file(archive),
                 ready=True,
             )
             if not src.get("duration"):

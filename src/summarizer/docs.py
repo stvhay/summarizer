@@ -871,11 +871,12 @@ def extract_epub_chapter(
         ]
         end_candidates: list[str] | None = None
         same_file_next = False
+        cached_start_html: str | None = None
         if same_spine_candidates and info["spine"][start_sp] in names:
-            start_html = _read_zip_member(zf, info["spine"][start_sp], budget=budget).decode("utf-8", errors="replace")
+            cached_start_html = _read_zip_member(zf, info["spine"][start_sp], budget=budget).decode("utf-8", errors="replace")
             anchor_targets = {f for f in [entry.get("fragment"), *same_spine_candidates] if f}
-            ap = _AnchorOffsetParser(start_html, anchor_targets)
-            ap.feed(start_html)
+            ap = _AnchorOffsetParser(cached_start_html, anchor_targets)
+            ap.feed(cached_start_html)
             ap.close()
             start_pos = ap.offsets.get(entry.get("fragment"), 0) if entry.get("fragment") else 0
             later_same_spine = [f for f in same_spine_candidates if (ap.offsets.get(f) is not None and ap.offsets[f] > start_pos)]
@@ -895,7 +896,10 @@ def extract_epub_chapter(
         for sp_idx, sp_href in enumerate(spine_slice):
             if sp_href not in names:
                 continue
-            html_str = _read_zip_member(zf, sp_href, budget=budget).decode("utf-8", errors="replace")
+            if sp_idx == 0 and cached_start_html is not None:
+                html_str = cached_start_html
+            else:
+                html_str = _read_zip_member(zf, sp_href, budget=budget).decode("utf-8", errors="replace")
             start_frag = entry.get("fragment") if sp_idx == 0 else None
             end_frag = tail_frag if (tail_frag and sp_idx == len(spine_slice) - 1) else None
             if start_frag or end_frag or (end_candidates and sp_idx == len(spine_slice) - 1):
