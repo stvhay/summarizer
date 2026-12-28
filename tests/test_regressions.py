@@ -2023,3 +2023,77 @@ class RegressionsTest(unittest.TestCase):
                 t0 = time.monotonic()
                 adapt_for_gist(p, gdir)
                 self.assertLess(time.monotonic() - t0, 0.3, label)
+
+    def test_round11_chained_q_escaped_parens_nested_perf_and_edge_cases(self) -> None:
+        import time
+
+        self.assertEqual(
+            sanitize_public_url("https://e.com/a?a=1?b=2?c=3?d=4?token=SECRET"),
+            "https://e.com/a",
+        )
+        self.assertEqual(
+            sanitize_public_url("https://e.com/a#a=1?b=2?c=3?token=SECRET"),
+            "https://e.com/a",
+        )
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw).resolve()
+            gdir = tmp / "gist-r11"
+            gdir.mkdir()
+
+            secret_cases = [
+                ("chain_q.md", "SECRET", "https://e.com/a?a=1?b=2?c=3?token=SECRET\n"),
+                ("chain_u.md", "SECRET", "https://e.com/a?u=https://b.com/?x=1?y=2?token=SECRET\n"),
+                ("chain_u_enc.md", "SECRET", "https://e.com/a?u=https%3A%2F%2Fb.com%2F%3Fx%3D1%3Fy%3D2%3Ftoken%3DSECRET\n"),
+                ("chain_next.md", "SECRET", "https://e.com/a?next=/p?x=1?y=2?access_token=SECRET\n"),
+                ("chain_frag.md", "SECRET", "https://e.com/a#a=1?b=2?c=3?token=SECRET\n"),
+                ("line_chain.md", "SECRET", "see https://e.com/cb ?state=1?token=SECRET\n"),
+                ("esc_rp_user.md", "SECRET", r"[a](https://u:pa\)SECRET@h/x)" + "\n"),
+                ("esc_rp_tok.md", "SECRET", r"[a](https://ghp_a\)SECRET@h/x)" + "\n"),
+                ("raw_rp_user.md", "SECRET", "[a](https://u:pa)SECRET@h/x)\n"),
+                ("raw_rp_tok.md", "SECRET", "[a](https://ghp_a)SECRET@h/x)\n"),
+                ("inline_ang_h.md", "SECRET", "e.com/cb?x=<https://ok.com>#token=SECRET\n"),
+                ("inline_ang_s.md", "SECRET", "e.com/cb?x=<https://ok.com>;token=SECRET\n"),
+                ("touch_link.md", "SECRET", "https://ok.com/[b](u=https://u:SECRET@h/x)\n"),
+                ("nested_list.md", "SECRET", "- - [a]: cb?token=SECRET\n"),
+                ("list_bq.md", "SECRET", "- > [a]: cb?token=SECRET\n"),
+                ("long_num_list.md", "SECRET", "12345. [a]: cb?token=SECRET\n"),
+                ("db_us.md", "SECRET", "my_db:5432?password=SECRET\n"),
+                ("db_eq.md", "SECRET", "U=db:5432?password=SECRET\n"),
+                ("db_at.md", "SECRET", "u@db:5432?password=SECRET\n"),
+                ("db_brace.md", "SECRET", "{db:5432?password=SECRET}\n"),
+                ("db_bold.md", "SECRET", "**db:5432?password=SECRET**\n"),
+            ]
+            for fname, secret_val, body in secret_cases:
+                note = gdir / fname
+                note.write_text("# T\n\n" + body)
+                with self.assertRaises((SummarizerError, ValueError), msg=fname) as ctx:
+                    adapt_for_gist(note, gdir)
+                self.assertNotIn(secret_val, str(ctx.exception), fname)
+
+            ok_cases = [
+                ("ba_empty_bold.md", "**[page](https://example.com/a?basic-auth=)**\n"),
+                ("ba_empty_adj.md", "[page](https://example.com/a?basic-auth=)[next](https://example.com)\n"),
+                ("ba_ws_bold.md", "**[page]( https://example.com/a?basic-auth=on)**\n"),
+                ("bold_and_or.md", "**and/or?key=5**\n"),
+                ("em_and_or.md", "<em>and/or?key=5</em>\n"),
+                ("math_fn_q.md", "$f(x/y)?key=5$\n"),
+                ("john_semi.md", "John:16;key=5\n"),
+                ("line_semi.md", "line:12;key=5\n"),
+                ("and_or_semi_q.md", "and/or;x?key=5\n"),
+                ("many_semi_key.md", ";".join(f"p{i}" for i in range(20)) + ";key=5\n"),
+            ]
+            for fname, body in ok_cases:
+                note = gdir / fname
+                note.write_text("# T\n\n" + body)
+                adapt_for_gist(note, gdir)
+
+            # Linear scaling checks (< 0.3s each).
+            for label, payload in (
+                ("md_nested_closed", "](" * 20000 + ")" * 20000),
+                ("rep_q_chain", "https://e.com/a?" + ("?" * 80000) + "=1"),
+            ):
+                p = gdir / f"perf11_{label}.md"
+                p.write_text("# T\n\n" + payload + "\n")
+                t0 = time.monotonic()
+                adapt_for_gist(p, gdir)
+                self.assertLess(time.monotonic() - t0, 0.3, label)
