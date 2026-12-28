@@ -53,7 +53,16 @@ from .docs import (
 )
 from .frontmatter import dump_frontmatter, extract_title, parse_markdown
 from .manifest import MANIFEST_FILE, Item
-from .media import acquire_media, canonical_source_digest, embed_chapters, ffprobe_info, normalize_episode_guid, run_ytdlp, source_matches_identity
+from .media import (
+    acquire_media,
+    canonical_source_digest,
+    embed_chapters,
+    ffprobe_info,
+    find_matching_source,
+    normalize_episode_guid,
+    run_ytdlp,
+    source_matches_identity,
+)
 from .subtitles import detect_diarization, format_transcript, parse_srt, render_srt, slice_cues
 from .visuals import build_montage, crop_region, extract_burst, extract_overview, extract_scenes, optimize_images
 
@@ -725,20 +734,19 @@ def add_source(
 
     with Item.open(directory, readonly=False) as item:
         resume_id: str | None = None
-        for prev in item.data.get("sources", []):
-            same = source_matches_identity(
-                prev,
-                source=source,
-                source_digest=source_digest,
-                feed_digest=feed_digest,
-                episode_guid=episode_guid,
-                src_sha256=src_sha256,
-            )
-            if same and (source_id is None or prev.get("id") == source_id):
-                if prev.get("ready") is not False:
-                    return {"status": "ok", "resumed": True, "directory": str(item.directory), "source": prev}
-                resume_id = prev["id"]
-                break
+        prev = find_matching_source(
+            item,
+            source=source,
+            source_digest=source_digest,
+            feed_digest=feed_digest,
+            episode_guid=episode_guid,
+            src_sha256=src_sha256,
+            source_id=source_id,
+        )
+        if prev is not None:
+            if prev.get("ready") is not False:
+                return {"status": "ok", "resumed": True, "directory": str(item.directory), "source": prev}
+            resume_id = prev["id"]
 
         idx = len(item.data.get("sources", [])) + 1
         stem = feed_ep["title"] if feed_ep is not None else Path(urlparse(source).path or source).stem

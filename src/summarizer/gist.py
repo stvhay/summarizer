@@ -95,8 +95,10 @@ def _load_public_meta(source_dir: Path) -> dict:
 
 
 def _safe_local_label(raw: str) -> str:
-    if any(tok in raw for tok in ("://", "//", "?", ";", "@", "\\")) or is_secret_url(raw):
-        return "<redacted-target>"
+    variants = (raw, unquote(raw), unquote(unquote(raw)))
+    for v in variants:
+        if any(tok in v for tok in ("://", "//", "?", ";", "@", "\\", ":", "=")) or is_secret_url(v):
+            return "<redacted-target>"
     return raw.partition("#")[0]
 
 
@@ -155,7 +157,12 @@ def adapt_for_gist(md_path: Path, source_dir: Path) -> tuple[str, list[Path], st
     # Whole-text scan catches bare URLs, autolinks, reference definitions, HTML attrs, headers, and code spans.
     leaked = find_secret_urls(rendered)
     if leaked:
-        require(False, f"Refusing to publish signed or credentialed URL to Gist: {redact_url(leaked[0])}")
+        line_no = next(
+            (i for i, line in enumerate(rendered.splitlines(), 1) if any(tok in line for tok in leaked) or find_secret_urls(line)),
+            None,
+        )
+        loc = f" (line {line_no})" if line_no is not None else ""
+        require(False, f"Refusing to publish signed or credentialed URL to Gist{loc}: {redact_url(leaked[0])}")
 
     # Validate non-code-span local links strictly against containment and image-only policy.
     images: list[Path] = []

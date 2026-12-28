@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -300,17 +301,35 @@ def optimize_images(
         dest = contained_path(out_dir, dest_name)
         used_lower.add(dest_name.lower())
         plan.append((src_path, dest))
-    input_paths = {p for p, _ in plan}
     for src_path, dest in plan:
-        require(dest not in input_paths or dest == src_path, f"Output path would overwrite another input image: {dest}")
+        if dest.exists():
+            for other_src, _ in plan:
+                try:
+                    if os.path.samefile(dest, other_src) and not os.path.samefile(src_path, other_src):
+                        require(False, f"Output path would overwrite another input image: {dest}")
+                except OSError:
+                    pass
     out_dir.mkdir(parents=True, exist_ok=True)
     has_magick = bool(shutil.which("magick"))
     outputs: list[Path] = []
     for src_path, dest in plan:
-        if has_magick:
-            run_cmd(["magick", src_path, "-strip", "-quality", str(quality), "-resize", f"{max_width}x>", dest], log=log)
-        else:
-            run_cmd([*FFMPEG_FORCE, "-i", src_path, "-vf", f"scale='min({max_width},iw)':-2", "-q:v", "2", dest], log=log)
-        require(dest.is_file() and dest.stat().st_size > 0, f"Failed optimizing image: {dest}")
+        in_place = False
+        if dest.exists():
+            try:
+                in_place = os.path.samefile(dest, src_path)
+            except OSError:
+                in_place = False
+        target = (dest.parent / f".tmp-opt-{dest.name}") if in_place else dest
+        try:
+            if has_magick:
+                run_cmd(["magick", src_path, "-strip", "-quality", str(quality), "-resize", f"{max_width}x>", target], log=log)
+            else:
+                run_cmd([*FFMPEG_FORCE, "-i", src_path, "-vf", f"scale='min({max_width},iw)':-2", "-q:v", "2", target], log=log)
+            require(target.is_file() and target.stat().st_size > 0, f"Failed optimizing image: {dest}")
+            if in_place:
+                os.replace(target, dest)
+        finally:
+            if in_place:
+                target.unlink(missing_ok=True)
         outputs.append(dest)
     return outputs

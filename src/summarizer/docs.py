@@ -703,20 +703,34 @@ class _AnchorOffsetParser(HTMLParser):
                     self.offsets[v] = self._line_starts[lineno - 1] + col
 
 
-def _slice_xhtml_fragment(html_str: str, start_frag: str | None, end_frag: str | None) -> str:
+def _slice_xhtml_fragment(
+    html_str: str,
+    start_frag: str | None,
+    end_frag: str | None,
+    *,
+    end_candidates: list[str] | None = None,
+) -> str:
     """Slice XHTML between anchor id/name markers in linear time via HTMLParser."""
     if start_frag and end_frag == start_frag:
         end_frag = None
-    targets = {f for f in (start_frag, end_frag) if f}
+    targets = {f for f in [start_frag, end_frag, *(end_candidates or [])] if f}
     if not targets:
         return html_str
     parser = _AnchorOffsetParser(html_str, targets)
     parser.feed(html_str)
     parser.close()
     start_pos = parser.offsets.get(start_frag, 0) if start_frag else 0
-    end_pos = parser.offsets.get(end_frag, len(html_str)) if end_frag else len(html_str)
-    if end_pos < start_pos:
+    if end_candidates is not None:
         end_pos = len(html_str)
+        for cand in end_candidates:
+            pos = parser.offsets.get(cand)
+            if pos is not None and pos > start_pos:
+                end_pos = pos
+                break
+    else:
+        end_pos = parser.offsets.get(end_frag, len(html_str)) if end_frag else len(html_str)
+        if end_pos < start_pos:
+            end_pos = len(html_str)
     return html_str[start_pos:end_pos]
 
 
@@ -850,9 +864,15 @@ def extract_epub_chapter(
         None,
     )
     same_file_next = next_entry is not None and next_entry["spine_index"] == start_sp
+    end_candidates: list[str] | None = None
     if same_file_next:
         spine_slice = info["spine"][start_sp : start_sp + 1]
         tail_frag = next_entry.get("fragment") if next_entry else None
+        end_candidates = [
+            later["fragment"]
+            for later in toc[selected_idx + 1 :]
+            if later["spine_index"] == start_sp and later.get("fragment") and later["fragment"] != entry.get("fragment")
+        ]
     else:
         next_sp_entry = next((later for later in toc[selected_idx + 1 :] if later["spine_index"] > start_sp), None)
         end_sp = next_sp_entry["spine_index"] if next_sp_entry else len(info["spine"])
@@ -872,8 +892,13 @@ def extract_epub_chapter(
             html_str = _read_zip_member(zf, sp_href, budget=budget).decode("utf-8", errors="replace")
             start_frag = entry.get("fragment") if sp_idx == 0 else None
             end_frag = tail_frag if (tail_frag and sp_idx == len(spine_slice) - 1) else None
-            if start_frag or end_frag:
-                html_str = _slice_xhtml_fragment(html_str, start_frag, end_frag)
+            if start_frag or end_frag or (end_candidates and sp_idx == len(spine_slice) - 1):
+                html_str = _slice_xhtml_fragment(
+                    html_str,
+                    start_frag,
+                    end_frag,
+                    end_candidates=end_candidates if sp_idx == len(spine_slice) - 1 else None,
+                )
             parsed = extract_html(html_str)
             if parsed["text"]:
                 text_blocks.append(parsed["text"])

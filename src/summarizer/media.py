@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import time
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+import uuid
 import xml.etree.ElementTree as ET
 
 from .asr import (
@@ -30,6 +31,7 @@ from .core import (
     AUDIO_EXTS,
     FFMPEG,
     FFMPEG_FORCE,
+    atomic_write_bytes,
     atomic_write_json,
     atomic_write_text,
     download_url,
@@ -37,6 +39,7 @@ from .core import (
     format_date,
     host_matches,
     is_http_url,
+    is_secret_url,
     require,
     run_cmd,
     safe_path,
@@ -349,7 +352,7 @@ def _apply_diarization(
                 "run `summarizer models fetch diarize` then `summarizer transcribe`."
             )
         return cues, None, None
-    diar_path = out_dir / "diarization.json"
+    diar_path = work_dir / f"{ident}.diarization.staged.json"
     atomic_write_json(diar_path, [{"start_ms": s.start_ms, "end_ms": s.end_ms, "speaker": s.speaker} for s in segments])
     return align_speakers(work_cues, segments), "sherpa-onnx", diar_path
 
@@ -362,9 +365,10 @@ def _finalize_media_transcript(
     ident: str,
     out_dir: Path,
     group_transcript: bool = True,
+    staged_diar: Path | None = None,
     on_commit: Callable[[Path, Path, int, dict[str, str]], None] | None = None,
 ) -> tuple[Path, Path, int, dict[str, str]]:
-    """Stage SRT/transcript/archive, verify round-trip and hashes, and roll back through manifest save."""
+    """Stage SRT/transcript/diarization/archive, verify hashes, and roll back safely through manifest save."""
     work_dir = item.ensure_work_dir()
     staged_srt = work_dir / f"{ident}.staged.srt"
     srt_text = render_srt(cues)
@@ -376,60 +380,76 @@ def _finalize_media_transcript(
         "Subtitle serialization round-trip changed speaker or cue content",
     )
     txt_text = format_transcript(roundtripped, group_paragraphs=group_transcript)
+    tx_id = uuid.uuid4().hex[:8]
     srt_out = out_dir / f"{ident}.srt"
     txt_out = out_dir / f"{ident}.transcript.txt"
-    tmp_srt = out_dir / f".tmp-{ident}.srt"
-    tmp_txt = out_dir / f".tmp-{ident}.transcript.txt"
+    tmp_srt = out_dir / f".tmp-{ident}-{tx_id}.srt"
+    tmp_txt = out_dir / f".tmp-{ident}-{tx_id}.transcript.txt"
+    diar_out = (out_dir / "diarization.json") if staged_diar is not None else None
+    tmp_diar = (out_dir / f".tmp-{ident}-{tx_id}.diarization.json") if staged_diar is not None else None
     prev_data = copy.deepcopy(item.data)
-    targets = [
-        (archive, out_dir / f".bak-{ident}{archive.suffix}"),
-        (srt_out, out_dir / f".bak-{ident}.srt"),
-        (txt_out, out_dir / f".bak-{ident}.transcript.txt"),
+    targets: list[tuple[Path, Path]] = [
+        (archive, out_dir / f".bak-{ident}-{tx_id}{archive.suffix}"),
+        (srt_out, out_dir / f".bak-{ident}-{tx_id}.srt"),
+        (txt_out, out_dir / f".bak-{ident}-{tx_id}.transcript.txt"),
     ]
+    if diar_out is not None:
+        targets.append((diar_out, out_dir / f".bak-{ident}-{tx_id}.diarization.json"))
     existed: dict[Path, bool] = {}
-    backed_up: set[Path] = set()
-    keep_backups: set[Path] = set()
+    created_backups: set[Path] = set()
+    unrestored: set[Path] = set()
     try:
         atomic_write_text(tmp_srt, srt_text)
         atomic_write_text(tmp_txt, txt_text)
+        if staged_diar is not None and tmp_diar is not None:
+            atomic_write_bytes(tmp_diar, staged_diar.read_bytes())
         for target, bak in targets:
             existed[target] = target.is_file()
             if existed[target]:
-                bak.unlink(missing_ok=True)
                 try:
                     os.link(target, bak)
                 except OSError:
                     shutil.copy2(target, bak)
-                backed_up.add(bak)
+                created_backups.add(bak)
         sub_index, hashes = embed_subtitles_verified(
             archive, staged_srt, roundtripped, audio_only=(archive.suffix == ".mka"), log=item.log
         )
         os.replace(tmp_srt, srt_out)
         os.replace(tmp_txt, txt_out)
+        if diar_out is not None and tmp_diar is not None:
+            os.replace(tmp_diar, diar_out)
         item.record(archive)
         item.record(srt_out)
         item.record(txt_out)
+        if diar_out is not None:
+            item.record(diar_out)
         if on_commit is not None:
             on_commit(srt_out, txt_out, sub_index, hashes)
-    except BaseException:
+    except BaseException as exc:
+        # Mark every backup created by this tx as retained before restoring so interrupts never delete them.
+        unrestored.update(created_backups)
         for target, bak in targets:
             if target not in existed:
                 continue
             try:
-                if existed[target] and bak in backed_up and bak.is_file():
+                if existed[target] and bak in created_backups and bak.is_file():
                     os.replace(bak, target)
+                    unrestored.discard(bak)
                 elif not existed[target]:
                     target.unlink(missing_ok=True)
             except OSError:
-                if bak in backed_up:
-                    keep_backups.add(bak)
+                pass
         item.data = prev_data
+        if unrestored:
+            exc.add_note(f"Retained recovery backup(s): {', '.join(str(p) for p in sorted(unrestored))}")
         raise
     finally:
         tmp_srt.unlink(missing_ok=True)
         tmp_txt.unlink(missing_ok=True)
-        for _target, bak in targets:
-            if bak not in keep_backups:
+        if tmp_diar is not None:
+            tmp_diar.unlink(missing_ok=True)
+        for bak in created_backups:
+            if bak not in unrestored:
                 bak.unlink(missing_ok=True)
     return srt_out, txt_out, sub_index, hashes
 
@@ -523,6 +543,12 @@ def _legacy_url_candidates(source: str) -> set[str]:
     return candidates
 
 
+def _legacy_url_matches(stored_src: str, source: str) -> bool:
+    if is_secret_url(source):
+        return stored_src == source.strip()
+    return stored_src in _legacy_url_candidates(source)
+
+
 def source_matches_identity(
     entry: dict,
     *,
@@ -536,19 +562,48 @@ def source_matches_identity(
     if episode_guid is not None:
         if entry.get("episode_guid") != episode_guid:
             return False
-        stored_feed = entry.get("feed_digest") or entry.get("source_digest")
-        if stored_feed is not None:
-            return stored_feed == feed_digest
+        if entry.get("feed_digest") is not None:
+            return entry["feed_digest"] == feed_digest
+        if entry.get("source_digest") is not None:
+            if entry["source_digest"] == feed_digest:
+                return True
+            if not is_http_url(source) and entry["source_digest"] == sha256_text(source.strip(), 32):
+                return True
+            return False
         stored_src = entry.get("source")
         if isinstance(stored_src, str) and is_http_url(stored_src):
-            return stored_src in _legacy_url_candidates(source)
+            return _legacy_url_matches(stored_src, source)
         return False
     if src_sha256 is not None:
         return entry.get("source_sha256") == src_sha256 or entry.get("sha256") == src_sha256
     if entry.get("source_digest") is not None:
         return entry["source_digest"] == source_digest
     stored = entry.get("source")
-    return bool(stored) and stored in _legacy_url_candidates(source)
+    return isinstance(stored, str) and bool(stored) and _legacy_url_matches(stored, source)
+
+
+def find_matching_source(
+    item: Item,
+    *,
+    source: str,
+    source_digest: str,
+    feed_digest: str | None = None,
+    episode_guid: str | None = None,
+    src_sha256: str | None = None,
+    source_id: str | None = None,
+) -> dict | None:
+    """Return the first existing manifest source matching identity (and optional ID)."""
+    for prev in item.data.get("sources", []):
+        if source_matches_identity(
+            prev,
+            source=source,
+            source_digest=source_digest,
+            feed_digest=feed_digest,
+            episode_guid=episode_guid,
+            src_sha256=src_sha256,
+        ) and (source_id is None or prev.get("id") == source_id):
+            return prev
+    return None
 
 
 def _enforce_source_identity(
@@ -623,16 +678,15 @@ def acquire_media(
         matched_id: str | None = None
         if source_id is None:
             assert feed_digest is not None
-            for prev in item.data.get("sources", []):
-                if source_matches_identity(
-                    prev,
-                    source=source,
-                    source_digest=feed_digest,
-                    feed_digest=feed_digest,
-                    episode_guid=episode_guid,
-                ):
-                    matched_id = prev["id"]
-                    break
+            matched = find_matching_source(
+                item,
+                source=source,
+                source_digest=feed_digest,
+                feed_digest=feed_digest,
+                episode_guid=episode_guid,
+            )
+            if matched is not None:
+                matched_id = matched["id"]
         if source_id is not None or matched_id is not None:
             ident = validate_id(source_id or matched_id or "ep")
         elif not episode_guid.startswith("sha256:"):
@@ -726,18 +780,18 @@ def acquire_media(
                 preextracted_cues = parse_srt(emb_srt.read_text(encoding="utf-8-sig"))
 
     archive = out_dir / f"{ident}{ext}"
-    # Refuse reusing an unrecorded archive file, and persist pending source identity before acquisition.
+    # Refuse reusing an unrecorded archive file; never delete an existing archive until a replacement verifies.
     require(not (existing is None and archive.exists()), f"Unrecorded archive already exists for source ID '{ident}': {archive}")
-    if existing is not None and existing.get("ready") is False and archive.is_file():
-        archive_ok = False
+    need_acquire = not archive.is_file()
+    if archive.is_file() and existing is not None and existing.get("ready") is False:
         if existing.get("archive_verified"):
             try:
                 verify_archive(archive, no_subtitles=True, audio_only=audio_only)
-                archive_ok = True
+                need_acquire = False
             except Exception:
-                archive_ok = False
-        if not archive_ok:
-            archive.unlink(missing_ok=True)
+                need_acquire = True
+        else:
+            need_acquire = True
     meta_path = out_dir / f"{ident}.meta.json"
     atomic_write_json(meta_path, compact_metadata(raw_meta))
     item.record(meta_path)
@@ -753,11 +807,12 @@ def acquire_media(
             "source_sha256": src_sha256,
             "archive": item.rel(archive),
             "archive_verified": False,
+            "metadata_file": item.rel(meta_path),
             "ready": False,
         })
         item.save()
 
-    if not archive.is_file():
+    if need_acquire:
         tmp_archive = out_dir / f".tmp-acq-{ident}{ext}"
         for stale in out_dir.glob(f".tmp-acq-{ident}.*"):
             stale.unlink(missing_ok=True)
@@ -831,6 +886,17 @@ def acquire_media(
                 embed_chapters(archive, norm_ch, log=item.log)
         except Exception as exc:
             item.add_warning(f"Podcast chapters skipped: {exc}")
+
+    # Persist finalized pending metadata and verified archive state before transcription begins.
+    pending = item.find_source(source_id=ident)
+    if pending is not None:
+        pending.update(
+            archive_verified=True,
+            archive=item.rel(archive),
+            duration=duration,
+            metadata_file=item.rel(meta_path),
+        )
+        item.save()
 
     # Record clean public source reference (never raw feed URL with tokens).
     if skip_transcript:
@@ -922,8 +988,7 @@ def acquire_media(
     entry: dict = {}
 
     def _commit_acquire(srt_out: Path, txt_out: Path, sub_index: int, packet_hashes: dict[str, str]) -> None:
-        if diar_path is not None:
-            item.record(diar_path)
+        diar_rel = item.rel(out_dir / "diarization.json") if diar_path is not None else None
         diarized, speakers = detect_diarization(cues)
         entry.clear()
         entry.update({
@@ -942,7 +1007,7 @@ def acquire_media(
             "subtitle_index": sub_index,
             "transcript": item.rel(txt_out),
             "metadata_file": item.rel(meta_path),
-            "diarization": item.rel(diar_path) if diar_path else None,
+            "diarization": diar_rel,
             "packet_hashes": packet_hashes,
             "diarized": diarized,
             "diarizer": diarizer_used,
@@ -960,7 +1025,14 @@ def acquire_media(
         item.save()
 
     _finalize_media_transcript(
-        item, archive, cues, ident=ident, out_dir=out_dir, group_transcript=group_transcript, on_commit=_commit_acquire
+        item,
+        archive,
+        cues,
+        ident=ident,
+        out_dir=out_dir,
+        group_transcript=group_transcript,
+        staged_diar=diar_path,
+        on_commit=_commit_acquire,
     )
     return entry
 
@@ -987,6 +1059,11 @@ def retranscribe_item(
     with Item.open(directory, readonly=False) as item:
         src = _select_media_source(item, source_id)
         ident = src["id"]
+        if src.get("ready") is False:
+            require(
+                src.get("archive_verified") is True,
+                f"Cannot complete unverified pending source '{ident}'; re-run ingest or add first",
+            )
         archive = item.resolve(src["archive"])
         out_dir = archive.parent
         work_dir = item.ensure_work_dir()
@@ -1010,10 +1087,10 @@ def retranscribe_item(
             num_speakers=num_speakers, wav_path=wav_path, out_dir=out_dir, item=item,
             force=(diarize_mode != "off"), log=item.log,
         )
+
         def _commit_retranscribe(srt_out: Path, txt_out: Path, sub_index: int, packet_hashes: dict[str, str]) -> None:
             if diar_path is not None:
-                item.record(diar_path)
-                src["diarization"] = item.rel(diar_path)
+                src["diarization"] = item.rel(out_dir / "diarization.json")
             diarized, speakers = detect_diarization(cues)
             src.update(
                 subtitles=item.rel(srt_out),
@@ -1033,7 +1110,14 @@ def retranscribe_item(
             item.save()
 
         _finalize_media_transcript(
-            item, archive, cues, ident=ident, out_dir=out_dir, group_transcript=True, on_commit=_commit_retranscribe
+            item,
+            archive,
+            cues,
+            ident=ident,
+            out_dir=out_dir,
+            group_transcript=True,
+            staged_diar=diar_path,
+            on_commit=_commit_retranscribe,
         )
         return {"status": "ok", "directory": str(item.directory), "source": src}
 

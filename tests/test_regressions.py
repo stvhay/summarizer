@@ -23,7 +23,7 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from summarizer.config import load_config, set_config_value
-from summarizer.core import SummarizerError, _is_public_ip, _trim_url_candidate, fetch_url, sanitize_public_url
+from summarizer.core import SummarizerError, _is_public_ip, _trim_url_candidate, fetch_url, sanitize_public_url, sha256_text
 from summarizer.docs import _slice_xhtml_fragment, extract_epub_chapter, extract_recipe_html, pdf_detect_toc
 from summarizer.frontmatter import dump_frontmatter, parse_markdown
 from summarizer.gist import adapt_for_gist
@@ -881,8 +881,9 @@ class RegressionsTest(unittest.TestCase):
                         _finalize_media_transcript(item, target_arch, [Cue(0, 1500, "New text.")], ident=ing["id"], out_dir=rdir)
             self.assertEqual((rdir / ing["subtitles"]).read_bytes(), orig_srt)
             self.assertEqual((rdir / ing["transcript"]).read_bytes(), orig_txt)
-            retained = list(rdir.glob(f".bak-{ing['id']}.*"))
-            self.assertEqual([p.name for p in retained], [f".bak-{ing['id']}{target_arch.suffix}"])
+            retained = list(rdir.glob(f".bak-{ing['id']}-*"))
+            self.assertEqual(len(retained), 1)
+            self.assertTrue(retained[0].name.endswith(target_arch.suffix))
             self.assertEqual(retained[0].read_bytes(), orig_arch)
 
     def test_round4_epub_boundaries_speakers_and_optimize_input_guard(self) -> None:
@@ -924,3 +925,283 @@ class RegressionsTest(unittest.TestCase):
             with self.assertRaises(SummarizerError):
                 optimize_images([img1, img2], d_out)
             self.assertEqual(img2.read_bytes(), orig2)
+
+    def test_round5_html_entities_nested_secrets_akamai_and_no_prose_false_positives(self) -> None:
+        self.assertEqual(sanitize_public_url("https://e.com/a?token&equals;SECRET"), "https://e.com/a")
+        self.assertEqual(sanitize_public_url("https://e.com/a%3Bb"), "https://e.com/a%3Bb")
+        self.assertIsNone(sanitize_public_url("https://proxy.com/https%3A%2F%2Fe.com%2Fa%3Ftoken%3DSECRET"))
+        self.assertEqual(sanitize_public_url("https://e.com/login?next=%2Fcb%3Ftoken%3DSECRET&ok=1"), "https://e.com/login?ok=1")
+        self.assertEqual(sanitize_public_url("https://e.com/#/r%3Fsig%3DSECRET"), "https://e.com/")
+        self.assertIsNone(sanitize_public_url("https://web.archive.org/web/1/https://u:SECRET@e.com/a"))
+
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw).resolve()
+            gdir = tmp / "gist-r5"
+            gdir.mkdir()
+            secret_cases = [
+                ("ent_colon.md", "SECRET", "https&colon;//u:SECRET@e.com/a\n"),
+                ("ent_commat.md", "SECRET", "https://u&colon;SECRET&commat;e.com/a\n"),
+                ("ent_nl.md", "SECRET", '<a href="https://e.com/a?to&NewLine;ken=SECRET">x</a>\n'),
+                ("next_enc.md", "SECRET", "https://e.com/login?next=%2Fcb%3Ftoken%3DSECRET\n"),
+                ("proxy_enc.md", "SECRET", "https://proxy.com/https%3A%2F%2Fe.com%2Fa%3Ftoken%3DSECRET\n"),
+                ("wayback.md", "SECRET", "https://web.archive.org/web/1/https://u:SECRET@e.com/a\n"),
+                ("frag_enc.md", "SECRET", "https://e.com/#/r%3Fsig%3DSECRET\n"),
+                ("schemeless_nested.md", "SECRET", "https://e.com/?u=e.com%2Fa%3Fsig%3DSECRET\n"),
+                ("hdntl_q.md", "SECRET", "https://e.com/m.m3u8?hdntl=exp=1~acl=/*~hmac=SECRET\n"),
+                ("hdntl_p.md", "SECRET", "https://e.com/hdntl=exp=1~acl=/*~hmac=SECRET/m.m3u8\n"),
+                ("path_only.md", "SECRET", "https://e.com/a/token=SECRET/b\n"),
+                ("sessid.md", "SECRET", "https://e.com/a?sessid=SECRET\n"),
+                ("session_key.md", "SECRET", "https://e.com/a?session_key=SECRET\n"),
+                ("consumer_key.md", "SECRET", "https://e.com/a?consumer_key=SECRET\n"),
+                ("account_key.md", "SECRET", "https://e.com/a?account_key=SECRET\n"),
+                ("license_key.md", "SECRET", "https://e.com/a?license_key=SECRET\n"),
+                ("auth_code.md", "SECRET", "https://e.com/a?auth_code=SECRET\n"),
+                ("passphrase.md", "SECRET", "https://e.com/a?passphrase=SECRET\n"),
+                ("passcode.md", "SECRET", "https://e.com/a?passcode=SECRET\n"),
+                ("pw.md", "SECRET", "https://e.com/a?pw=SECRET\n"),
+                ("bearer.md", "SECRET", "https://e.com/a?bearer=SECRET\n"),
+                ("otp.md", "SECRET", "https://e.com/a?otp=SECRET\n"),
+                ("user_pass.md", "SECRET", "https://e.com/a?user[pass]=SECRET\n"),
+                ("api_space.md", "SECRET", "https://e.com/a?api%20key=SECRET\n"),
+                ("triple_slash.md", "SECRET", "https:///u:SECRET@e.com/a\n"),
+                ("no_slash.md", "SECRET", "https:u:SECRET@e.com/a\n"),
+                ("poster_nl.md", "SECRET", '<video poster="https://e.com/a?x=1&\ntoken=SECRET"></video>\n'),
+                ("enc_local1.md", "SECRET", "![x](%2F%2Fe.com%2Fa%3Ftoken%3DSECRET)\n"),
+                ("enc_local2.md", "SECRET", "![x](https:e.com/a%3Ftoken%3DSECRET)\n"),
+            ]
+            for fname, secret_val, body in secret_cases:
+                note = gdir / fname
+                note.write_text("# T\n\n" + body)
+                with self.assertRaises((SummarizerError, ValueError), msg=fname) as ctx:
+                    adapt_for_gist(note, gdir)
+                self.assertNotIn(secret_val, str(ctx.exception), fname)
+
+            # Long numeric entity and lone surrogate must not crash or break UTF-8.
+            ent_safe = gdir / "ent_safe.md"
+            ent_safe.write_text("# T\n\nSafe &#" + "1" * 5000 + "; and &#xD800;\n")
+            rendered_safe, _, _ = adapt_for_gist(ent_safe, gdir)
+            rendered_safe.encode("utf-8")
+
+            # Technical prose without URLs must NOT trigger false positives.
+            prose_ok = gdir / "prose_ok.md"
+            prose_ok.write_text("# T\n\nUse `int x;key=5`, `cmd;TOKEN=$(x)`, and a&nbsp;key=value.\n")
+            rendered_prose, _, _ = adapt_for_gist(prose_ok, gdir)
+            self.assertIn("int x;key=5", rendered_prose)
+
+    def test_round5_non_destructive_retry_verified_retranscribe_and_pending_meta(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw).resolve()
+            ws = tmp / "local"
+            env = {"SUMMARIZER_CONFIG": str(tmp / "cfg.toml"), "SUMMARIZER_ALLOW_PRIVATE_NET": "1"}
+            cfg = load_config()
+
+            # 1. Valid legacy pending archive survives offline failed retry untouched.
+            leg_dir = ws / "summaries" / "leg-keep"
+            leg_dir.mkdir(parents=True)
+            valid_aud = make_audio(tmp / "valid.mka", duration=2.0)
+            orig_bytes = valid_aud.read_bytes()
+            kept_arch = leg_dir / "ep1-old.mka"
+            kept_arch.write_bytes(orig_bytes)
+            feed_url = "https://example.invalid/feed.xml"
+            feed_dig = canonical_source_digest(feed_url)
+            (leg_dir / "manifest.json").write_text(json.dumps({
+                "version": 1, "kind": "podcast", "slug": "leg-keep", "ready": False, "files": {},
+                "sources": [{
+                    "id": "ep1-old", "kind": "podcast", "source": f"podcast:ep1-old",
+                    "source_digest": feed_dig, "episode_guid": "ep1",
+                    "archive": "ep1-old.mka", "ready": False,
+                }],
+            }))
+            ep_offline = {"title": "Ep", "guid": "ep1", "audio_url": "http://127.0.0.1:9/missing.mp3"}
+            with patch.dict(os.environ, {"SUMMARIZER_ALLOW_PRIVATE_NET": "1"}):
+                with Item.open(leg_dir, readonly=False) as leg_item:
+                    with self.assertRaises(Exception):
+                        acquire_media(leg_item, cfg, source=feed_url, audio_only=True, feed_episode=ep_offline)
+            self.assertTrue(kept_arch.is_file())
+            self.assertEqual(kept_arch.read_bytes(), orig_bytes)
+
+            # 2. Previously verified archive survives transient ffprobe failure + offline retry untouched.
+            mf = json.loads((leg_dir / "manifest.json").read_text())
+            mf["sources"][0]["archive_verified"] = True
+            (leg_dir / "manifest.json").write_text(json.dumps(mf))
+            with patch.dict(os.environ, {"SUMMARIZER_ALLOW_PRIVATE_NET": "1"}):
+                with patch("summarizer.media.verify_archive", side_effect=SummarizerError("ffprobe unavailable")):
+                    with Item.open(leg_dir, readonly=False) as leg_item:
+                        with self.assertRaises(Exception):
+                            acquire_media(leg_item, cfg, source=feed_url, audio_only=True, feed_episode=ep_offline)
+            self.assertTrue(kept_arch.is_file())
+            self.assertEqual(kept_arch.read_bytes(), orig_bytes)
+
+            # 3. Unverified pending archive is refused by retranscribe_item.
+            mf["sources"][0]["archive_verified"] = False
+            (leg_dir / "manifest.json").write_text(json.dumps(mf))
+            with self.assertRaises(SummarizerError):
+                retranscribe_item(leg_dir, cfg, diarize="off")
+
+            # 4. Real interrupted podcast ingest (missing sidecar after remux) recovers via retranscribe and passes check.
+            aud = make_audio(tmp / "real_pod.mp3", duration=2.0)
+            missing_srt = tmp / "does_not_exist.srt"
+            run_cli("ingest", aud, "--workspace", ws, "--kind", "podcast", "--slug", "real-interrupted", "--subtitles", missing_srt, ok=False, env=env)
+            idir = ws / "summaries" / "real-interrupted"
+            run_cli("check", idir, ok=False, env=env)
+            fake_whisper = tmp / "whisper-cli"
+            fake_whisper.write_text(
+                f"#!{sys.executable}\n"
+                "import sys\nfrom pathlib import Path\n"
+                "args = sys.argv[1:]\n"
+                "Path(args[args.index('-of') + 1] + '.srt').write_text('1\\n00:00:00,000 --> 00:00:01,500\\nRecovered ASR.\\n')\n"
+            )
+            fake_whisper.chmod(0o755)
+            model = tmp / "m.bin"
+            model.write_bytes(b"fake")
+            run_cli("transcribe", idir, "--model", model, "--diarize", "off", env={**env, "PATH": str(tmp) + os.pathsep + os.environ["PATH"]})
+            self.assertEqual(run_cli("check", idir, env=env)["status"], "ok")
+
+    def test_round5_diarization_rollback_backup_preservation_and_legacy_feeds(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw).resolve()
+            ws = tmp / "local"
+            env = {"SUMMARIZER_CONFIG": str(tmp / "cfg.toml")}
+            cfg = load_config()
+            vid = make_video(tmp / "r5rb.mkv", duration=2.0)
+            srt = tmp / "r5rb.srt"
+            srt.write_text("1\n00:00:00,000 --> 00:00:01,500\nSPEAKER_00: Original.\n")
+            ing = run_cli("ingest", vid, "--workspace", ws, "--slug", "r5-rollback", "--subtitles", srt, env=env)
+            rdir = Path(ing["directory"])
+            arch = rdir / ing["archive"]
+            orig_arch = arch.read_bytes()
+            diar_file = rdir / "diarization.json"
+            diar_file.write_text('[{"start_ms": 0, "end_ms": 1500, "speaker": "OLD"}]\n')
+            with Item.open(rdir, readonly=False) as item:
+                item.record(diar_file)
+                item.data["sources"][0]["diarization"] = "diarization.json"
+                item.save()
+            orig_diar = diar_file.read_bytes()
+
+            # 1. Failed item.save() rolls back staged diarization.json cleanly.
+            staged_diar = tmp / "new_diar.json"
+            staged_diar.write_text('[{"start_ms": 0, "end_ms": 1500, "speaker": "NEW"}]\n')
+            with patch.object(Item, "save", side_effect=OSError("disk full")):
+                with Item.open(rdir, readonly=False) as item:
+                    with self.assertRaises(OSError):
+                        _finalize_media_transcript(
+                            item, arch, [Cue(0, 1500, "Updated.", "NEW")],
+                            ident=ing["id"], out_dir=rdir, staged_diar=staged_diar,
+                            on_commit=lambda *_: item.save(),
+                        )
+            self.assertEqual(diar_file.read_bytes(), orig_diar)
+            self.assertEqual(run_cli("check", rdir, env=env)["status"], "ok")
+
+            # 2. Two consecutive failed rollback attempts preserve the first recovery backup; KeyboardInterrupt keeps backups.
+            real_replace = os.replace
+            target_txt = rdir / ing["transcript"]
+
+            def fail_txt_and_arch_restore(src_p, dst_p):
+                if Path(dst_p) == target_txt and Path(src_p).name.startswith(".tmp-"):
+                    raise OSError("txt fail")
+                if Path(dst_p) == arch and Path(src_p).name.startswith(".bak-"):
+                    raise OSError("arch restore fail")
+                return real_replace(src_p, dst_p)
+
+            with Item.open(rdir, readonly=False) as item:
+                with patch("summarizer.media.os.replace", side_effect=fail_txt_and_arch_restore):
+                    with self.assertRaises(OSError) as ctx1:
+                        _finalize_media_transcript(item, arch, [Cue(0, 1500, "Try 1.")], ident=ing["id"], out_dir=rdir)
+            first_baks = list(rdir.glob(f".bak-{ing['id']}-*{arch.suffix}"))
+            self.assertEqual(len(first_baks), 1)
+            self.assertTrue(any("Retained recovery backup" in n for n in getattr(ctx1.exception, "__notes__", [])))
+
+            # Second failed run must NOT delete the first transaction's recovery backup!
+            with Item.open(rdir, readonly=False) as item:
+                with patch("summarizer.media.os.replace", side_effect=OSError("disk full 2")):
+                    with self.assertRaises(OSError):
+                        _finalize_media_transcript(item, arch, [Cue(0, 1500, "Try 2.")], ident=ing["id"], out_dir=rdir)
+            self.assertTrue(first_baks[0].is_file())
+            self.assertEqual(first_baks[0].read_bytes(), orig_arch)
+            first_baks[0].unlink()
+
+            def interrupt_restore(src_p, dst_p):
+                if Path(dst_p) == target_txt and Path(src_p).name.startswith(".tmp-"):
+                    raise OSError("txt fail")
+                if Path(dst_p) == arch and Path(src_p).name.startswith(".bak-"):
+                    raise KeyboardInterrupt("ctrl-c")
+                return real_replace(src_p, dst_p)
+
+            with Item.open(rdir, readonly=False) as item:
+                with patch("summarizer.media.os.replace", side_effect=interrupt_restore):
+                    with self.assertRaises(KeyboardInterrupt):
+                        _finalize_media_transcript(item, arch, [Cue(0, 1500, "Try 3.")], ident=ing["id"], out_dir=rdir)
+            ki_baks = list(rdir.glob(f".bak-{ing['id']}-*{arch.suffix}"))
+            self.assertTrue(ki_baks)
+
+            # 3. Digest-free unsigned legacy entry must NOT match distinct private feeds with differing query tokens.
+            leg_unsigned = {"id": "p-u", "kind": "podcast", "episode_guid": "ep1", "source": "https://example.com/feed.xml"}
+            self.assertFalse(
+                source_matches_identity(
+                    leg_unsigned,
+                    source="https://example.com/feed.xml?token=A",
+                    source_digest=canonical_source_digest("https://example.com/feed.xml?token=A"),
+                    feed_digest=canonical_source_digest("https://example.com/feed.xml?token=A"),
+                    episode_guid="ep1",
+                )
+            )
+            # Legacy c98d0d4 relative-path local feed matches same relative feed.xml input.
+            leg_rel = {
+                "id": "rel-ep", "kind": "podcast", "episode_guid": "ep1",
+                "source": "podcast:rel-ep", "source_digest": sha256_text("feed.xml", 32),
+            }
+            self.assertTrue(
+                source_matches_identity(
+                    leg_rel, source="feed.xml",
+                    source_digest=canonical_source_digest("feed.xml"),
+                    feed_digest=canonical_source_digest("feed.xml"),
+                    episode_guid="ep1",
+                )
+            )
+            self.assertFalse(
+                source_matches_identity(
+                    leg_rel, source="other-feed.xml",
+                    source_digest=canonical_source_digest("other-feed.xml"),
+                    feed_digest=canonical_source_digest("other-feed.xml"),
+                    episode_guid="ep1",
+                )
+            )
+
+    def test_round5_samefile_optimize_and_epub_dual_anchor(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw).resolve()
+            d_in = tmp / "i"; d_in.mkdir()
+            d_out = tmp / "o"; d_out.mkdir()
+            img_a = make_image(d_in / "a.png", color="green", size="16x16")
+            img_b = make_image(d_out / "B.png", color="red", size="16x16")
+            orig_b = img_b.read_bytes()
+            # Case-alias collision on case-insensitive FS must be refused (on case-sensitive FS, b.png != B.png).
+            if (d_out / "b.png").exists() and os.path.samefile(d_out / "b.png", img_b):
+                with self.assertRaises(SummarizerError):
+                    optimize_images([img_a, img_b], d_out, names=["b.png", "out.png"])
+                self.assertEqual(img_b.read_bytes(), orig_b)
+
+            # Hard-link collision must always be refused regardless of FS case sensitivity.
+            hard = d_out / "linked.png"
+            os.link(img_b, hard)
+            with self.assertRaises(SummarizerError):
+                optimize_images([img_a, img_b], d_out, names=["linked.png", "out.png"])
+            self.assertEqual(img_b.read_bytes(), orig_b)
+
+            # Intentional same-file in-place optimization succeeds cleanly.
+            solo = make_image(d_out / "solo.png", color="blue", size="20x20")
+            res = optimize_images([solo], d_out)
+            self.assertEqual(len(res), 1)
+            self.assertTrue(solo.is_file() and solo.stat().st_size > 0)
+
+            # EPUB dual anchors on one element (<h1 id="a" name="b">) must not return empty chapter 1.
+            ep = tmp / "dual_anchor.epub"
+            with zipfile.ZipFile(ep, "w") as zf:
+                zf.writestr("mimetype", "application/epub+zip")
+                zf.writestr("META-INF/container.xml", '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>')
+                zf.writestr("content.opf", '<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Dual</dc:title></metadata><manifest><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/><item id="s" href="s.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="s"/></spine></package>')
+                zf.writestr("nav.xhtml", '<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body><nav epub:type="toc"><ol><li><a href="s.xhtml#a">A</a></li><li><a href="s.xhtml#b">B</a></li><li><a href="s.xhtml#c">C</a></li></ol></nav></body></html>')
+                zf.writestr("s.xhtml", '<html><body><h1 id="a" name="b">Title</h1><p>Body text.</p><h1 id="c">Next</h1><p>Later text.</p></body></html>')
+            ch1 = extract_epub_chapter(ep, chapter=1)
+            self.assertIn("Body text", ch1["text"])
+            self.assertNotIn("Later text", ch1["text"])
