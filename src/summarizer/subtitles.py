@@ -9,15 +9,13 @@ import re
 
 from .core import FFMPEG, FFMPEG_FORCE, require, run_cmd, stamp_ms
 
-_SPEAKER_LABEL_RE = re.compile(
-    r"^(?:SPEAKER_\d{2}|Speaker\s+\d+|(?:(?:Dr|Mr|Mrs|Ms|Prof)\.[ \t]+)?[A-Z][A-Za-z.'-]*"
-    r"(?:[ \t]+(?:(?:de|da|del|van|von|la|le|al)[ \t]+)?(?:[A-Z][A-Za-z.'-]*|\d{1,2})){0,3})$"
+_SPEAKER_TOKEN = (
+    r"(?:SPEAKER_\d+|Speaker[ \t]*\d+"
+    r"|(?:(?:Dr|Mr|Mrs|Ms|Prof)\.[ \t]+)?[A-Z][A-Za-z0-9.'-]*"
+    r"(?:[ \t]+(?:(?:de|da|del|van|von|la|le|al)[ \t]+)?(?:[A-Z][A-Za-z0-9.'-]*|\d{1,2})){0,3})"
 )
-_SPEAKER_PREFIX_RE = re.compile(
-    r"^(SPEAKER_\d{2}|Speaker\s+\d+|(?:(?:Dr|Mr|Mrs|Ms|Prof)\.[ \t]+)?[A-Z][A-Za-z.'-]*"
-    r"(?:[ \t]+(?:(?:de|da|del|van|von|la|le|al)[ \t]+)?(?:[A-Z][A-Za-z.'-]*|\d{1,2})){0,3}):[ \t]+(.+)$",
-    re.DOTALL,
-)
+_SPEAKER_LABEL_RE = re.compile(rf"^{_SPEAKER_TOKEN}$")
+_SPEAKER_PREFIX_RE = re.compile(rf"^({_SPEAKER_TOKEN}):[ \t]+(.+)$", re.DOTALL)
 _VTT_VOICE_RE = re.compile(r"^<v\s+([^>]+)>(.+)$", re.DOTALL)
 _NON_SPEAKER_WORDS = {
     "note", "warning", "tip", "step", "example", "figure", "table", "equation",
@@ -57,7 +55,10 @@ def _split_speaker_prefix(text: str) -> tuple[str | None, str]:
     match = _SPEAKER_PREFIX_RE.match(stripped)
     if match:
         candidate = match.group(1).strip()
-        if candidate.lower() in _NON_SPEAKER_WORDS:
+        parts = candidate.split()
+        if candidate.lower() in _NON_SPEAKER_WORDS or (
+            len(parts) == 2 and parts[0].lower() in _NON_SPEAKER_WORDS and parts[1].isdigit()
+        ):
             return None, stripped
         if _SPEAKER_LABEL_RE.fullmatch(candidate):
             return candidate, match.group(2).strip()

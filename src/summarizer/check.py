@@ -145,6 +145,9 @@ def check_item(directory: Path, *, deep: bool = False) -> dict:
                 errors.append(f"Item preparation is incomplete (ready=false): {d}")
             warnings.extend(item.data.get("warnings", []))
             for src in item.data.get("sources", []):
+                if src.get("ready") is False:
+                    errors.append(f"Source '{src.get('id', '?')}' is incomplete (ready=false)")
+                    continue
                 if not src.get("archive"):
                     continue
                 archive = item.resolve(src["archive"])

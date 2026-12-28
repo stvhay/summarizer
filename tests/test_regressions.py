@@ -28,8 +28,8 @@ from summarizer.docs import _slice_xhtml_fragment, extract_epub_chapter, extract
 from summarizer.frontmatter import dump_frontmatter, parse_markdown
 from summarizer.gist import adapt_for_gist
 from summarizer.manifest import Item, clean_item
-from summarizer.media import embed_chapters, ffprobe_info, packet_hash
-from summarizer.subtitles import Cue, dedupe_rolling_cues, detect_diarization, parse_podcast_json, parse_srt
+from summarizer.media import _finalize_media_transcript, embed_chapters, ffprobe_info, packet_hash
+from summarizer.subtitles import Cue, dedupe_rolling_cues, detect_diarization, parse_podcast_json, parse_srt, parse_vtt
 from summarizer.asr import DiarizeSegment, align_speakers
 
 
@@ -498,3 +498,172 @@ class RegressionsTest(unittest.TestCase):
             draft.write_text(draft.read_text() + "\nCUSTOM EDIT\n")
             run_cli("ingest", html_file, "--workspace", ws, "--kind", "recipe", "--slug", "keep-draft", env=env)
             self.assertIn("CUSTOM EDIT", draft.read_text())
+
+    def test_round3_ip_secrets_retry_feed_scope_rollback_epub_speakers_and_optimize(self) -> None:
+        # 1. _is_public_ip works for IPv4, IPv4-mapped IPv6, IPv6, fec0::1, and loopback
+        self.assertTrue(_is_public_ip("8.8.8.8"))
+        self.assertTrue(_is_public_ip("::ffff:8.8.8.8"))
+        self.assertTrue(_is_public_ip("2606:4700:4700::1111"))
+        self.assertFalse(_is_public_ip("fec0::1"))
+        self.assertFalse(_is_public_ip("127.0.0.1"))
+
+        # 4. sanitize_public_url strips segment ;params & query secrets without double-encoding
+        once = sanitize_public_url("https://example.com/a;token=x;v=1/ep?auth=SECRET&q=a%20b&page=2")
+        self.assertEqual(once, "https://example.com/a;v=1/ep?q=a%20b&page=2")
+        self.assertEqual(sanitize_public_url(once), once)
+
+        # 10. Speaker1 / Speaker2 round-trip VTT -> SRT -> detect_diarization; prose & Step 1 rejected
+        vtt_cues = parse_vtt("WEBVTT\n\n00:00:00.000 --> 00:00:01.000\n<v Speaker1>First line.\n\n00:00:01.500 --> 00:00:02.500\n<v Speaker2>Second line.\n")
+        self.assertEqual([c.speaker for c in vtt_cues], ["Speaker1", "Speaker2"])
+        from summarizer.subtitles import render_srt
+        rt = parse_srt(render_srt(vtt_cues))
+        self.assertEqual([c.speaker for c in rt], ["Speaker1", "Speaker2"])
+        self.assertTrue(detect_diarization(rt)[0])
+        non_speakers = parse_srt(
+            "1\n00:00:00,000 --> 00:00:01,000\nHere is why: We can.\n\n"
+            "2\n00:00:02,000 --> 00:00:03,000\nStep 1: Mix well.\n"
+        )
+        self.assertFalse(detect_diarization(non_speakers)[0])
+
+        # 9. EPUB fragment slicing handles U+2028 line separator and same-anchor consecutive entries
+        ls_html = "<html><body>\u2028<h1 id=\"a\">Prev</h1><p>Alpha</p><h1 id=\"b\">Curr</h1><p>Beta</p></body></html>"
+        sliced_b = _slice_xhtml_fragment(ls_html, "b", None)
+        self.assertTrue(sliced_b.startswith('<h1 id="b">'))
+        self.assertNotIn("Alpha", sliced_b)
+        same_anchor = _slice_xhtml_fragment(ls_html, "a", "a")
+        self.assertIn("Alpha", same_anchor)
+
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw).resolve()
+            ws = tmp / "local"
+            env = {"SUMMARIZER_CONFIG": str(tmp / "cfg.toml"), "SUMMARIZER_ALLOW_PRIVATE_NET": "1"}
+
+            # 2. Gist secret URL detection (encoded keys, MD escapes, segment ;params, single quotes, multiline href) + redaction
+            gdir = tmp / "gist-r3"
+            gdir.mkdir()
+            secret_cases = [
+                ("enc1.md", "deadbeef", "# T\n\n[x](https://e.com/a?to%6ben=deadbeef)\n"),
+                ("enc2.md", "deadbeef", "# T\n\n[x](https://e.com/a?%73ig=deadbeef)\n"),
+                ("mdesc.md", "deadbeef", "# T\n\n[x](https://e.com/a?api\\_key=deadbeef)\n"),
+                ("seg.md", "deadbeef", "# T\n\n[x](https://e.com/a;token=deadbeef/b.mp3)\n"),
+                ("sq.md", "deadbeef", "# T\n\nhttps://e.com/a?t='x'&token=deadbeef\n"),
+                ("href.md", "deadbeef", '# T\n\n<a href="https://e.com/a?x=1&\ntoken=deadbeef">link</a>\n'),
+                ("badv6s.md", "deadbeef", "# T\n\nhttps://[your-host]/x?token=deadbeef\n"),
+            ]
+            for fname, secret_val, body in secret_cases:
+                p = gdir / fname
+                p.write_text(body)
+                with self.assertRaises(SummarizerError) as ctx:
+                    adapt_for_gist(p, gdir)
+                self.assertNotIn(secret_val, str(ctx.exception))
+            cli_err = run_cli("publish", "gist", gdir, "--file", gdir / "enc1.md", "--dry-run", ok=False, env=env)
+            self.assertNotIn("deadbeef", json.dumps(cli_err))
+
+            # 3. Harmless bracketed URLs pass adapt_for_gist without ValueError
+            ok_note = gdir / "harmless.md"
+            ok_note.write_text("# T\n\nsee http://[::1]. and https://[your-host]/x\n")
+            rendered, _, _ = adapt_for_gist(ok_note, gdir)
+            self.assertIn("http://[::1]", rendered)
+
+            # 5. Retry failed `add` (404 -> ready=false -> check fails -> restore -> retry succeeds)
+            site = tmp / "retry-site"
+            site.mkdir()
+            (site / "ep.srt").write_text("1\n00:00:00,000 --> 00:00:01,000\nHello retry.\n")
+            dos = Path(run_cli("ingest", "--workspace", ws, "--kind", "dossier", "--slug", "retry-dos", env=env)["directory"])
+            with LocalServer(site) as srv:
+                feed_a = site / "feed_a.xml"
+                feed_a.write_text(
+                    '<?xml version="1.0"?><rss version="2.0" xmlns:podcast="https://podcastindex.org/namespace/1.0">'
+                    "<channel><title>FeedA</title>"
+                    f'<item><title>SharedEp</title><guid>ep1</guid><enclosure url="{srv.url}/ep1.mp3" type="audio/mpeg"/>'
+                    f'<podcast:transcript url="{srv.url}/ep.srt" type="application/srt"/></item>'
+                    "</channel></rss>"
+                )
+                run_cli("add", dos, f"{srv.url}/feed_a.xml", "--episode", "0", ok=False, env=env)
+                # Incomplete source inside a ready dossier must fail check
+                run_cli("check", dos, env=env, ok=False)
+                # Restore audio and retry -> must acquire instead of returning resumed=true with ready=false
+                make_audio(site / "ep1.mp3", duration=2.0)
+                retried = run_cli("add", dos, f"{srv.url}/feed_a.xml", "--episode", "0", env=env)
+                self.assertFalse(retried.get("resumed", False))
+                self.assertTrue(retried["source"]["ready"])
+                self.assertTrue((dos / retried["source"]["archive"]).is_file())
+                self.assertEqual(run_cli("check", dos, env=env)["status"], "ok")
+
+                # 6. Two distinct feeds sharing identical <guid>ep1</guid> produce two distinct sources
+                feed_b = site / "feed_b.xml"
+                feed_b.write_text(
+                    '<?xml version="1.0"?><rss version="2.0" xmlns:podcast="https://podcastindex.org/namespace/1.0">'
+                    "<channel><title>FeedB</title>"
+                    f'<item><title>SharedEpB</title><guid>ep1</guid><enclosure url="{srv.url}/ep2.mp3" type="audio/mpeg"/>'
+                    f'<podcast:transcript url="{srv.url}/ep.srt" type="application/srt"/></item>'
+                    "</channel></rss>"
+                )
+                make_audio(site / "ep2.mp3", duration=2.0)
+                added_b = run_cli("add", dos, f"{srv.url}/feed_b.xml", "--episode", "0", env=env)
+                self.assertFalse(added_b.get("resumed", False))
+                self.assertNotEqual(retried["source"]["id"], added_b["source"]["id"])
+
+            # 7. Legacy pre-upgrade manifest lacking source_digest still resumes identical unsigned URL
+            from summarizer.media import _enforce_source_identity
+            leg_dir = ws / "summaries" / "legacy-url"
+            leg_dir.mkdir(parents=True)
+            leg_url = "https://example.com/articles/post-1"
+            (leg_dir / "manifest.json").write_text(json.dumps({
+                "version": 1, "kind": "dossier", "slug": "legacy-url", "ready": True, "files": {},
+                "sources": [{"id": "old-src", "kind": "web", "source": leg_url, "ready": True}],
+            }))
+            with Item.open(leg_dir, readonly=False) as leg_item:
+                matched = _enforce_source_identity(leg_item, "old-src", source=leg_url, source_digest="different-new-digest-check-skipped")
+                self.assertIsNotNone(matched)
+            leg_res = run_cli("add", leg_dir, leg_url, "--kind", "web", env=env)
+            self.assertTrue(leg_res.get("resumed", False))
+            self.assertEqual(leg_res["source"]["id"], "old-src")
+
+            # 8. _finalize_media_transcript rolls back archive, SRT, transcript, and manifest files on replace error
+            rb_vid = make_video(tmp / "rb.mkv", duration=2.0)
+            rb_srt = tmp / "rb.srt"
+            rb_srt.write_text("1\n00:00:00,000 --> 00:00:01,500\nOriginal text.\n")
+            rb_res = run_cli("ingest", rb_vid, "--workspace", ws, "--slug", "rollback-test", "--subtitles", rb_srt, env=env)
+            rb_dir = Path(rb_res["directory"])
+            orig_arch = (rb_dir / rb_res["archive"]).read_bytes()
+            orig_srt = (rb_dir / rb_res["subtitles"]).read_bytes()
+            orig_txt = (rb_dir / rb_res["transcript"]).read_bytes()
+            real_replace = os.replace
+            target_txt = rb_dir / rb_res["transcript"]
+
+            def fail_txt_replace(src_p, dst_p):
+                if Path(dst_p) == target_txt:
+                    raise OSError("simulated transcript replace failure")
+                return real_replace(src_p, dst_p)
+
+            with Item.open(rb_dir, readonly=False) as rb_item:
+                orig_files = dict(rb_item.data["files"])
+                with patch("summarizer.media.os.replace", side_effect=fail_txt_replace):
+                    with self.assertRaises(OSError):
+                        _finalize_media_transcript(
+                            rb_item, rb_dir / rb_res["archive"],
+                            [Cue(0, 1500, "Changed text.")],
+                            ident=rb_res["id"], out_dir=rb_dir,
+                        )
+                self.assertEqual(rb_item.data["files"], orig_files)
+            self.assertEqual((rb_dir / rb_res["archive"]).read_bytes(), orig_arch)
+            self.assertEqual((rb_dir / rb_res["subtitles"]).read_bytes(), orig_srt)
+            self.assertEqual((rb_dir / rb_res["transcript"]).read_bytes(), orig_txt)
+
+            # 11. visuals optimize disambiguates auto-derived collisions and rejects duplicate --names before writing
+            s_space = make_image(tmp / "Slide 1.png", color="green", size="20x20")
+            s_dash = make_image(tmp / "Slide-1.png", color="red", size="20x20")
+            opt_pair = run_cli("visuals", "optimize", s_space, s_dash, "--out", tmp / "opt-pair", env=env)
+            self.assertEqual(len({Path(p).name for p in opt_pair["images"]}), 2)
+            self.assertTrue(all(Path(p).suffix == ".png" and Path(p).is_file() for p in opt_pair["images"]))
+
+            cjk1 = make_image(tmp / "図一.png", color="blue", size="20x20")
+            cjk2 = make_image(tmp / "図二.png", color="yellow", size="20x20")
+            opt_cjk = run_cli("visuals", "optimize", cjk1, cjk2, "--out", tmp / "opt-cjk", env=env)
+            self.assertEqual(len({Path(p).name for p in opt_cjk["images"]}), 2)
+            self.assertTrue(all(Path(p).suffix == ".png" and Path(p).is_file() for p in opt_cjk["images"]))
+
+            dup_out = tmp / "opt-dup"
+            run_cli("visuals", "optimize", s_space, s_dash, "--out", dup_out, "--names", "a.png", "A.png", ok=False, env=env)
+            self.assertFalse(dup_out.exists())

@@ -18,6 +18,7 @@ from .core import (
     format_duration,
     is_http_url,
     is_secret_url,
+    redact_url,
     require,
     run_cmd,
     safe_path,
@@ -148,7 +149,7 @@ def adapt_for_gist(md_path: Path, source_dir: Path) -> tuple[str, list[Path], st
     # Whole-text scan catches bare URLs, autolinks, reference definitions, HTML attrs, headers, and code spans.
     leaked = find_secret_urls(rendered)
     if leaked:
-        require(False, f"Refusing to publish signed or credentialed URL to Gist: {leaked[0]}")
+        require(False, f"Refusing to publish signed or credentialed URL to Gist: {redact_url(leaked[0])}")
 
     # Validate non-code-span local links strictly against containment and image-only policy.
     images: list[Path] = []
@@ -162,7 +163,7 @@ def adapt_for_gist(md_path: Path, source_dir: Path) -> tuple[str, list[Path], st
             if target.startswith("#") or target.startswith("mailto:"):
                 continue
             if is_http_url(target):
-                require(not is_secret_url(target), f"Refusing to publish signed or credentialed URL to Gist: {target}")
+                require(not is_secret_url(target), f"Refusing to publish signed or credentialed URL to Gist: {redact_url(target)}")
                 continue
             unquoted = unquote(target.partition("#")[0])
             raw_rel = Path(unquoted)

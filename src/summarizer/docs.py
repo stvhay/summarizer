@@ -687,8 +687,13 @@ class _AnchorOffsetParser(HTMLParser):
         self.targets = targets
         self.offsets: dict[str, int] = {}
         self._line_starts = [0]
-        for line in html_str.splitlines(keepends=True):
-            self._line_starts.append(self._line_starts[-1] + len(line))
+        pos = 0
+        while True:
+            idx = html_str.find("\n", pos)
+            if idx == -1:
+                break
+            pos = idx + 1
+            self._line_starts.append(pos)
 
     def handle_starttag(self, _tag: str, attrs: list[tuple[str, str | None]]) -> None:
         for k, v in attrs:
@@ -708,7 +713,7 @@ def _slice_xhtml_fragment(html_str: str, start_frag: str | None, end_frag: str |
     parser.close()
     start_pos = parser.offsets.get(start_frag, 0) if start_frag else 0
     end_pos = parser.offsets.get(end_frag, len(html_str)) if end_frag else len(html_str)
-    if end_pos < start_pos:
+    if end_pos <= start_pos:
         end_pos = len(html_str)
     return html_str[start_pos:end_pos]
 

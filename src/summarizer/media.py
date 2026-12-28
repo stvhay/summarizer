@@ -379,18 +379,43 @@ def _finalize_media_transcript(
     tmp_txt = out_dir / f".tmp-{ident}.transcript.txt"
     atomic_write_text(tmp_srt, srt_text)
     atomic_write_text(tmp_txt, txt_text)
+    prev_files = dict(item.data.get("files", {}))
+    targets = [
+        (archive, out_dir / f".bak-{ident}{archive.suffix}"),
+        (srt_out, out_dir / f".bak-{ident}.srt"),
+        (txt_out, out_dir / f".bak-{ident}.transcript.txt"),
+    ]
+    existed: dict[Path, bool] = {}
+    for target, bak in targets:
+        existed[target] = target.is_file()
+        if existed[target]:
+            bak.unlink(missing_ok=True)
+            try:
+                os.link(target, bak)
+            except OSError:
+                shutil.copy2(target, bak)
     try:
         sub_index, hashes = embed_subtitles_verified(
             archive, staged_srt, roundtripped, audio_only=(archive.suffix == ".mka"), log=item.log
         )
         os.replace(tmp_srt, srt_out)
         os.replace(tmp_txt, txt_out)
+        item.record(archive)
+        item.record(srt_out)
+        item.record(txt_out)
+    except BaseException:
+        for target, bak in targets:
+            if existed.get(target) and bak.is_file():
+                os.replace(bak, target)
+            elif not existed.get(target):
+                target.unlink(missing_ok=True)
+        item.data["files"] = prev_files
+        raise
     finally:
         tmp_srt.unlink(missing_ok=True)
         tmp_txt.unlink(missing_ok=True)
-    item.record(archive)
-    item.record(srt_out)
-    item.record(txt_out)
+        for _target, bak in targets:
+            bak.unlink(missing_ok=True)
     return srt_out, txt_out, sub_index, hashes
 
 
@@ -452,11 +477,45 @@ def _select_text_track(streams: list[dict], *, language: str, subtitle_stream: i
     return tracks
 
 
+def canonical_source_digest(source: str) -> str:
+    """Compute a stable SHA-256 prefix for HTTP(S) URLs or normalized local file paths."""
+    if is_http_url(source):
+        return sha256_text(source.strip(), 32)
+    return sha256_text(str(safe_path(source)), 32)
+
+
+def source_matches_identity(
+    entry: dict,
+    *,
+    source: str,
+    source_digest: str,
+    feed_digest: str | None = None,
+    episode_guid: str | None = None,
+    src_sha256: str | None = None,
+) -> bool:
+    """Return True if an existing manifest source entry represents the same underlying source."""
+    if episode_guid is not None:
+        if entry.get("episode_guid") != episode_guid:
+            return False
+        stored_feed = entry.get("feed_digest") or entry.get("source_digest")
+        if stored_feed is not None:
+            return stored_feed == feed_digest
+        return True
+    if src_sha256 is not None:
+        return entry.get("source_sha256") == src_sha256 or entry.get("sha256") == src_sha256
+    if entry.get("source_digest") is not None:
+        return entry["source_digest"] == source_digest
+    stored = entry.get("source")
+    return bool(stored) and stored in (source.strip(), sanitize_public_url(source))
+
+
 def _enforce_source_identity(
     item: Item,
     ident: str,
     *,
+    source: str,
     source_digest: str,
+    feed_digest: str | None = None,
     episode_guid: str | None = None,
     src_sha256: str | None = None,
 ) -> dict | None:
@@ -464,10 +523,13 @@ def _enforce_source_identity(
     existing = item.find_source(source_id=ident)
     if existing is None:
         return None
-    same_origin = (
-        (episode_guid is not None and existing.get("episode_guid") == episode_guid)
-        or (src_sha256 is not None and existing.get("source_sha256") == src_sha256)
-        or (episode_guid is None and src_sha256 is None and existing.get("source_digest") == source_digest)
+    same_origin = source_matches_identity(
+        existing,
+        source=source,
+        source_digest=source_digest,
+        feed_digest=feed_digest,
+        episode_guid=episode_guid,
+        src_sha256=src_sha256,
     )
     require(same_origin, f"Source ID '{ident}' already belongs to a different source; pick a unique --id")
     return existing
@@ -510,6 +572,7 @@ def acquire_media(
     audio_url = source
     episode_guid: str | None = None
     src_sha256: str | None = None
+    feed_digest: str | None = canonical_source_digest(source) if feed_episode is not None else None
 
     if feed_episode is not None:
         audio_url = feed_episode["audio_url"]
@@ -518,11 +581,11 @@ def acquire_media(
         if raw_guid and raw_guid != audio_url and not is_http_url(raw_guid):
             episode_guid = raw_guid
             slug_part = re.sub(r"[^A-Za-z0-9_-]+", "-", raw_guid).strip("-")[:24] or "ep"
-            ident = validate_id(source_id or f"{slug_part}-{sha256_text(raw_guid, 8)}")
+            ident = validate_id(source_id or f"{slug_part}-{sha256_text(f'{feed_digest}:{raw_guid}', 8)}")
         else:
             key = raw_guid or audio_url
             episode_guid = "sha256:" + sha256_text(key, 32)
-            ident = validate_id(source_id or f"ep-{sha256_text(key, 12)}")
+            ident = validate_id(source_id or f"ep-{sha256_text(f'{feed_digest}:{key}', 12)}")
         public_page = sanitize_public_url(feed_episode.get("link"))
         raw_meta = {
             "id": ident,
@@ -577,9 +640,15 @@ def acquire_media(
         }
         source = str(src_path)
 
-    source_digest = sha256_text(source, 32)
+    source_digest = canonical_source_digest(source)
     existing = _enforce_source_identity(
-        item, ident, source_digest=source_digest, episode_guid=episode_guid, src_sha256=src_sha256
+        item,
+        ident,
+        source=source,
+        source_digest=source_digest,
+        feed_digest=feed_digest,
+        episode_guid=episode_guid,
+        src_sha256=src_sha256,
     )
     if existing and existing.get("ready") and existing.get("archive") and item.resolve(existing["archive"]).is_file():
         if skip_transcript or existing.get("transcript"):
@@ -603,8 +672,9 @@ def acquire_media(
 
     archive = out_dir / f"{ident}{ext}"
     # Refuse reusing an unrecorded archive file, and persist pending source identity before acquisition.
-    if existing is None and archive.exists():
-        raise ValueError(f"Unrecorded archive already exists for source ID '{ident}': {archive}")
+    require(not (existing is None and archive.exists()), f"Unrecorded archive already exists for source ID '{ident}': {archive}")
+    if existing is not None and existing.get("ready") is False and archive.is_file() and archive.stat().st_size == 0:
+        archive.unlink(missing_ok=True)
     meta_path = out_dir / f"{ident}.meta.json"
     atomic_write_json(meta_path, compact_metadata(raw_meta))
     item.record(meta_path)
@@ -615,6 +685,7 @@ def acquire_media(
             "kind": "podcast" if audio_only else "video",
             "source": stored_source,
             "source_digest": source_digest,
+            "feed_digest": feed_digest,
             "episode_guid": episode_guid,
             "source_sha256": src_sha256,
             "archive": item.rel(archive),
@@ -696,6 +767,7 @@ def acquire_media(
             "kind": "podcast" if audio_only else "video",
             "source": stored_source,
             "source_digest": source_digest,
+            "feed_digest": feed_digest,
             "episode_guid": episode_guid,
             "source_sha256": src_sha256,
             "title": raw_meta.get("title") or ident,
@@ -778,6 +850,7 @@ def acquire_media(
         "kind": "podcast" if audio_only else "video",
         "source": stored_source,
         "source_digest": source_digest,
+        "feed_digest": feed_digest,
         "episode_guid": episode_guid,
         "source_sha256": src_sha256,
         "title": raw_meta.get("title") or ident,

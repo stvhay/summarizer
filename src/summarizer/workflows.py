@@ -53,7 +53,7 @@ from .docs import (
 )
 from .frontmatter import dump_frontmatter, extract_title, parse_markdown
 from .manifest import MANIFEST_FILE, Item
-from .media import acquire_media, embed_chapters, ffprobe_info, run_ytdlp
+from .media import acquire_media, canonical_source_digest, embed_chapters, ffprobe_info, run_ytdlp, source_matches_identity
 from .subtitles import detect_diarization, format_transcript, parse_srt, render_srt, slice_cues
 from .visuals import build_montage, crop_region, extract_burst, extract_overview, extract_scenes, optimize_images
 
@@ -711,10 +711,12 @@ def add_source(
     feed_info = feed_ep = None
     episode_guid: str | None = None
     src_sha256: str | None = None
-    source_digest = sha256_text(source, 32)
+    source_digest = canonical_source_digest(source)
+    feed_digest: str | None = None
     if resolved_kind == "podcast":
         feed_info, feed_ep = _resolve_podcast_source(source, episode)
         if feed_ep is not None:
+            feed_digest = source_digest
             raw_guid = str(feed_ep.get("guid") or "")
             audio_url = feed_ep["audio_url"]
             if raw_guid and raw_guid != audio_url and not is_http_url(raw_guid):
@@ -727,27 +729,38 @@ def add_source(
         src_sha256 = sha256_file(local_p)
 
     with Item.open(directory, readonly=False) as item:
+        resume_id: str | None = None
         for prev in item.data.get("sources", []):
-            same = (
-                (episode_guid is not None and prev.get("episode_guid") == episode_guid)
-                or (src_sha256 is not None and (prev.get("source_sha256") == src_sha256 or prev.get("sha256") == src_sha256))
-                or (episode_guid is None and src_sha256 is None and prev.get("source_digest") == source_digest)
+            same = source_matches_identity(
+                prev,
+                source=source,
+                source_digest=source_digest,
+                feed_digest=feed_digest,
+                episode_guid=episode_guid,
+                src_sha256=src_sha256,
             )
             if same and (source_id is None or prev.get("id") == source_id):
-                return {"status": "ok", "resumed": True, "directory": str(item.directory), "source": prev}
+                if prev.get("ready") is not False:
+                    return {"status": "ok", "resumed": True, "directory": str(item.directory), "source": prev}
+                resume_id = prev["id"]
+                break
 
         idx = len(item.data.get("sources", [])) + 1
         stem = feed_ep["title"] if feed_ep is not None else Path(urlparse(source).path or source).stem
-        src_id = validate_id(source_id or f"src-{idx:02d}-{slugify(label or stem, max_words=3)}")
+        src_id = validate_id(source_id or resume_id or f"src-{idx:02d}-{slugify(label or stem, max_words=3)}")
         owner = item.find_source(source_id=src_id)
         if owner is not None:
-            same_owner = (
-                (episode_guid is not None and owner.get("episode_guid") == episode_guid)
-                or (src_sha256 is not None and (owner.get("source_sha256") == src_sha256 or owner.get("sha256") == src_sha256))
-                or (episode_guid is None and src_sha256 is None and owner.get("source_digest") == source_digest)
+            same_owner = source_matches_identity(
+                owner,
+                source=source,
+                source_digest=source_digest,
+                feed_digest=feed_digest,
+                episode_guid=episode_guid,
+                src_sha256=src_sha256,
             )
             require(same_owner, f"Source ID '{src_id}' already belongs to a different source")
-            return {"status": "ok", "resumed": True, "directory": str(item.directory), "source": owner}
+            if owner.get("ready") is not False:
+                return {"status": "ok", "resumed": True, "directory": str(item.directory), "source": owner}
 
         subdir = f"sources/{src_id}"
         src_dir = item.resolve(subdir)
@@ -1082,29 +1095,28 @@ def run_visuals(
     assert directory is not None
     d = safe_path(directory)
 
-    if action == "crop":
-        require(page is not None and box and name, "Provide --page, --box x,y,w,h, and --name")
-        assert page is not None and box is not None and name is not None
-        require(bool(re.fullmatch(r"[A-Za-z0-9._-]+", name)), "Invalid figure name")
-        pages_dir = d / "pages"
-        src_img = next((pages_dir / pat for pat in (f"page-{page:03d}.png", f"page-{page:02d}.png", f"page-{page:03d}.jpg") if (pages_dir / pat).is_file()), None)
-        require(src_img is not None, f"Rendered page image for page {page} not found under {pages_dir}")
-        assert src_img is not None
-        out_name = name if Path(name).suffix.lower() in (".png", ".jpg", ".jpeg", ".webp") else f"{name}.png"
-        dest = d / "images" / out_name
-        crop_region(src_img, dest, box=box, max_width=max_width)
-        if (d / MANIFEST_FILE).is_file():
-            with Item.open(d, readonly=False) as item:
+    # Hold exclusive lock for the full visual extraction (including crop) so concurrent `clean --apply` cannot race.
+    ctx = Item.open(d, readonly=False) if (d / MANIFEST_FILE).is_file() else nullcontext(None)
+    with ctx as item:
+        if action == "crop":
+            require(page is not None and box and name, "Provide --page, --box x,y,w,h, and --name")
+            assert page is not None and box is not None and name is not None
+            require(bool(re.fullmatch(r"[A-Za-z0-9._-]+", name)), "Invalid figure name")
+            pages_dir = d / "pages"
+            src_img = next((pages_dir / pat for pat in (f"page-{page:03d}.png", f"page-{page:02d}.png", f"page-{page:03d}.jpg") if (pages_dir / pat).is_file()), None)
+            require(src_img is not None, f"Rendered page image for page {page} not found under {pages_dir}")
+            assert src_img is not None
+            out_name = name if Path(name).suffix.lower() in (".png", ".jpg", ".jpeg", ".webp") else f"{name}.png"
+            dest = d / "images" / out_name
+            crop_region(src_img, dest, box=box, max_width=max_width)
+            if item is not None:
                 rel = item.record(dest)
                 figs = item.data.setdefault("metadata", {}).setdefault("cropped_figures", [])
                 if rel not in figs:
                     figs.append(rel)
                 item.save()
-        return {"status": "ok", "image": str(dest), "markdown": f"![{Path(out_name).stem}](images/{out_name})", "sha256": sha256_file(dest)}
+            return {"status": "ok", "image": str(dest), "markdown": f"![{Path(out_name).stem}](images/{out_name})", "sha256": sha256_file(dest)}
 
-    # Hold exclusive lock for the full visual extraction so concurrent `clean --apply` cannot race.
-    ctx = Item.open(d, readonly=False) if (d / MANIFEST_FILE).is_file() else nullcontext(None)
-    with ctx as item:
         if item is not None:
             src = item.primary_media_source()
             require(src is not None and src.get("archive"), f"No media archive found in {d}")

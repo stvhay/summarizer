@@ -8,7 +8,7 @@ import re
 import shutil
 import subprocess
 
-from .core import FFMPEG_FORCE, contained_path, require, run_cmd, safe_path, stamp_ms
+from .core import FFMPEG_FORCE, contained_path, require, run_cmd, safe_path, sha256_text, stamp_ms
 
 
 def _probe_duration(archive: Path) -> float:
@@ -273,20 +273,37 @@ def optimize_images(
     require(inputs, "No input images provided")
     if names is not None:
         require(len(names) == len(inputs), "--names count must match input image count")
-    out_dir.mkdir(parents=True, exist_ok=True)
-    has_magick = bool(shutil.which("magick"))
-    outputs: list[Path] = []
+    plan: list[tuple[Path, Path]] = []
+    used_lower: set[str] = set()
     for idx, src in enumerate(inputs):
         src_path = safe_path(src)
         require(src_path.is_file(), f"Image not found: {src_path}")
-        dest_name = names[idx] if names else src_path.name
-        if not Path(dest_name).suffix:
-            dest_name += src_path.suffix or ".jpg"
         if names is not None:
+            dest_name = names[idx]
+            if not Path(dest_name).suffix:
+                dest_name += src_path.suffix or ".jpg"
             require(bool(re.fullmatch(r"[A-Za-z0-9._-]+", dest_name)) and dest_name not in (".", ".."), f"Invalid output image name: {dest_name}")
+            require(dest_name.lower() not in used_lower, f"Duplicate output image name: {dest_name}")
         else:
-            dest_name = re.sub(r"[^A-Za-z0-9._-]+", "-", dest_name).strip(".-") or f"image-{idx + 1}.jpg"
+            raw_suffix = src_path.suffix.lower()
+            safe_suffix = raw_suffix if re.fullmatch(r"\.[a-z0-9]+", raw_suffix) else ".jpg"
+            clean_stem = re.sub(r"[^A-Za-z0-9_-]+", "-", src_path.stem).strip("._-")
+            if clean_stem != src_path.stem:
+                stem = f"{clean_stem}-{sha256_text(src_path.name, 6)}" if clean_stem else f"image-{sha256_text(src_path.name, 6)}"
+            else:
+                stem = clean_stem
+            dest_name = f"{stem}{safe_suffix}"
+            n = 2
+            while dest_name.lower() in used_lower:
+                dest_name = f"{stem}-{n}{safe_suffix}"
+                n += 1
         dest = contained_path(out_dir, dest_name)
+        used_lower.add(dest_name.lower())
+        plan.append((src_path, dest))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    has_magick = bool(shutil.which("magick"))
+    outputs: list[Path] = []
+    for src_path, dest in plan:
         if has_magick:
             run_cmd(["magick", src_path, "-strip", "-quality", str(quality), "-resize", f"{max_width}x>", dest], log=log)
         else:
