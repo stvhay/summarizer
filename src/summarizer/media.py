@@ -526,6 +526,14 @@ def _recorded_sha256(item: Item, rel_path: str | None) -> str | None:
     return rec if isinstance(rec, str) and rec else None
 
 
+def _expected_archive_sha256(item: Item, src: dict) -> str | None:
+    canonical = _recorded_sha256(item, src.get("archive"))
+    if canonical is not None:
+        return canonical
+    legacy = src.get("archive_sha256")
+    return legacy if isinstance(legacy, str) and legacy else None
+
+
 def canonical_source_digest(source: str) -> str:
     """Compute a stable SHA-256 prefix for HTTP(S) URLs or normalized local file paths."""
     if is_http_url(source):
@@ -800,7 +808,7 @@ def acquire_media(
     require(not (existing is None and meta_path.exists()), f"Unrecorded metadata already exists for source ID '{ident}': {meta_path}")
     need_acquire = not archive.is_file()
     if archive.is_file() and existing is not None and existing.get("ready") is False:
-        recorded_sha = _recorded_sha256(item, existing.get("archive"))
+        recorded_sha = _expected_archive_sha256(item, existing)
         if existing.get("archive_verified") is True and recorded_sha:
             try:
                 if sha256_file(archive) == recorded_sha:
@@ -899,6 +907,7 @@ def acquire_media(
         raw_meta["duration"] = duration
 
         if feed_episode and feed_episode.get("chapters_url"):
+            chap_archive = out_dir / f".tmp-acq-{ident}.chapters{ext}"
             try:
                 chapters_json = json.loads(fetch_text(feed_episode["chapters_url"])[0])
                 raw_ch = chapters_json.get("chapters") or []
@@ -908,13 +917,23 @@ def acquire_media(
                     e_sec = float(raw_ch[idx + 1].get("startTime", duration)) if idx + 1 < len(raw_ch) else duration
                     norm_ch.append({"title": str(ch.get("title") or f"Chapter {idx + 1}"), "start_sec": max(0.0, s_sec), "end_sec": max(s_sec + 0.001, e_sec)})
                 if norm_ch:
-                    if staged_archive is None:
-                        shutil.copy2(archive, tmp_archive)
+                    base_for_ch = staged_archive if staged_archive is not None else archive
+                    shutil.copy2(base_for_ch, chap_archive)
+                    embed_chapters(chap_archive, norm_ch, log=item.log)
+                    ch_info = verify_archive(chap_archive, no_subtitles=True, audio_only=audio_only, log=item.log)
+                    ch_dur_raw = ch_info.get("format", {}).get("duration")
+                    require(ch_dur_raw is not None, "Invalid archive duration after chapter embedding")
+                    ch_dur = float(ch_dur_raw)
+                    require(math.isfinite(ch_dur) and ch_dur > 0, "Invalid archive duration after chapter embedding")
+                    if staged_archive is not None:
+                        os.replace(chap_archive, staged_archive)
+                    else:
+                        os.replace(chap_archive, tmp_archive)
                         staged_archive = tmp_archive
-                    embed_chapters(staged_archive, norm_ch, log=item.log)
-                    verify_archive(staged_archive, no_subtitles=True, audio_only=audio_only, log=item.log)
             except Exception as exc:
                 item.add_warning(f"Podcast chapters skipped: {exc}")
+            finally:
+                chap_archive.unlink(missing_ok=True)
 
         # Atomically promote staged archive/chapters + finalized metadata + manifest record together.
         meta_existed = meta_path.is_file()
@@ -943,6 +962,7 @@ def acquire_media(
                     duration=duration,
                     metadata_file=item.rel(meta_path),
                 )
+                pending.pop("archive_sha256", None)
             item.save()
         except BaseException as exc:
             if arch_bak_created and bak_arch is not None:
@@ -1132,7 +1152,7 @@ def retranscribe_item(
         ident = src["id"]
         archive = item.resolve(src["archive"])
         if src.get("ready") is False:
-            recorded_sha = _recorded_sha256(item, src["archive"])
+            recorded_sha = _expected_archive_sha256(item, src)
             require(
                 src.get("archive_verified") is True and bool(recorded_sha),
                 f"Cannot complete unverified pending source '{ident}'; re-run ingest or add first",
@@ -1190,6 +1210,7 @@ def retranscribe_item(
                 archive_verified=True,
                 ready=True,
             )
+            src.pop("archive_sha256", None)
             if not src.get("duration"):
                 src["duration"] = float(ffprobe_info(archive)["format"]["duration"])
             item.data["ready"] = True

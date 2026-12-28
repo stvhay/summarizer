@@ -1640,6 +1640,195 @@ class RegressionsTest(unittest.TestCase):
                 zf.writestr("nav.xhtml", '<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body><nav epub:type="toc"><ol><li><a href="s1.xhtml#a">A</a></li><li><a href="s1.xhtml#b">B</a></li><li><a href="s2.xhtml">S2</a></li></ol></nav></body></html>')
                 zf.writestr("s1.xhtml", body_html)
                 zf.writestr("s2.xhtml", "<html><body><p>Next.</p></body></html>")
-            with patch.object(docs_mod, "_EPUB_TOTAL_MAX_BYTES", 2000):
+            with patch.object(docs_mod, "_EPUB_TOTAL_MAX_BYTES", 1200):
                 ch1 = extract_epub_chapter(ep, chapter=1)
                 self.assertIn("x" * 100, ch1["text"])
+            with patch.object(docs_mod, "_EPUB_TOTAL_MAX_BYTES", 900):
+                with self.assertRaises(SummarizerError):
+                    extract_epub_chapter(ep, chapter=1)
+
+    def test_round8_chapter_failure_preserves_verified_archive(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw).resolve()
+            ws = tmp / "local"
+            cfg = load_config()
+            site = tmp / "ch-fail"; site.mkdir()
+            make_audio(site / "ep.mp3", duration=2.0)
+            (site / "ch.json").write_text(json.dumps({"version": "1.2.0", "chapters": [{"startTime": 0, "title": "Intro"}]}))
+            srt = tmp / "ok.srt"; srt.write_text("1\n00:00:00,000 --> 00:00:01,500\nHello.\n")
+
+            def corrupt_embed(path: Path, *_a, **_kw):
+                path.write_bytes(b"corrupt")
+                raise OSError("chapter write failed")
+
+            with patch.dict(os.environ, {"SUMMARIZER_ALLOW_PRIVATE_NET": "1"}):
+                with LocalServer(site) as srv:
+                    feed_url = f"{srv.url}/feed.xml"
+                    ep_ch = {"title": "E", "guid": "ep1", "audio_url": f"{srv.url}/ep.mp3", "chapters_url": f"{srv.url}/ch.json"}
+
+                    # 1. Fresh acquisition: partial chapter write leaves pre-chapter verified archive intact.
+                    d1 = ws / "summaries" / "fresh-ch-corrupt"
+                    d1.mkdir(parents=True)
+                    (d1 / "manifest.json").write_text(json.dumps({"version": 1, "kind": "podcast", "slug": "fresh-ch-corrupt", "ready": False, "sources": [], "files": {}}))
+                    with patch("summarizer.media.embed_chapters", side_effect=corrupt_embed):
+                        with Item.open(d1, readonly=False) as item:
+                            src1 = acquire_media(item, cfg, source=feed_url, audio_only=True, feed_episode=ep_ch, subtitles=srt)
+                    self.assertTrue(src1["ready"])
+                    self.assertEqual(run_cli("check", d1, "--deep", env={"SUMMARIZER_CONFIG": str(tmp / "cfg.toml")})["status"], "ok")
+
+                    # 2. Pending retry: post-edit verification failure leaves previous verified archive intact.
+                    d2 = ws / "summaries" / "retry-ch-verify"
+                    d2.mkdir(parents=True)
+                    (d2 / "manifest.json").write_text(json.dumps({"version": 1, "kind": "podcast", "slug": "retry-ch-verify", "ready": False, "sources": [], "files": {}}))
+                    with Item.open(d2, readonly=False) as item:
+                        with self.assertRaises((SummarizerError, OSError)):
+                            acquire_media(item, cfg, source=feed_url, audio_only=True, feed_episode={"title": "E", "guid": "ep1", "audio_url": f"{srv.url}/ep.mp3"}, subtitles=tmp / "missing.srt")
+                    mf2 = json.loads((d2 / "manifest.json").read_text())
+                    arch2 = d2 / mf2["sources"][0]["archive"]
+                    orig_arch2 = arch2.read_bytes()
+
+                    def corrupt_silently(path: Path, *_a, **_kw):
+                        path.write_bytes(b"damaged")
+                        return "mkvpropedit"
+
+                    with patch("summarizer.media.embed_chapters", side_effect=corrupt_silently):
+                        with Item.open(d2, readonly=False) as item:
+                            src2 = acquire_media(item, cfg, source=feed_url, audio_only=True, feed_episode=ep_ch, subtitles=srt)
+                    self.assertTrue(src2["ready"])
+                    self.assertEqual(run_cli("check", d2, "--deep", env={"SUMMARIZER_CONFIG": str(tmp / "cfg.toml")})["status"], "ok")
+                    # Confirm damaged bytes were never promoted.
+                    self.assertNotEqual(arch2.read_bytes(), b"damaged")
+                    self.assertGreater(len(arch2.read_bytes()), len(orig_arch2) // 2)
+
+    def test_round8_legacy_archive_sha256_migration_and_precedence(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw).resolve()
+            ws = tmp / "local"
+            env = {"SUMMARIZER_CONFIG": str(tmp / "cfg.toml")}
+            cfg = load_config()
+            aud = make_audio(tmp / "leg.mp3", duration=2.0)
+            srt = tmp / "leg.srt"; srt.write_text("1\n00:00:00,000 --> 00:00:01,500\nLegacy line.\n")
+            ing = run_cli("ingest", aud, "--workspace", ws, "--kind", "podcast", "--slug", "leg-sha", "--subtitles", srt, env=env)
+            ldir = Path(ing["directory"])
+            arch = ldir / ing["archive"]
+            arch_sha = json.loads((ldir / "manifest.json").read_text())["files"][ing["archive"]]["sha256"]
+
+            # 1. Matching legacy archive_sha256 without files entry recovers offline and removes legacy field.
+            mf_path = ldir / "manifest.json"
+            mf = json.loads(mf_path.read_text())
+            mf["ready"] = False
+            mf["sources"][0]["ready"] = False
+            mf["sources"][0]["archive_verified"] = True
+            mf["sources"][0]["archive_sha256"] = arch_sha
+            mf["files"].pop(ing["archive"], None)
+            mf_path.write_text(json.dumps(mf))
+            res = retranscribe_item(ldir, cfg, diarize="off", reuse_transcript=True)
+            self.assertTrue(res["source"]["ready"])
+            mf_after = json.loads(mf_path.read_text())
+            self.assertNotIn("archive_sha256", mf_after["sources"][0])
+            self.assertIn(ing["archive"], mf_after["files"])
+
+            # 2. Mismatched legacy archive_sha256 is rejected.
+            mf["sources"][0]["archive_sha256"] = "0" * 64
+            mf["files"].pop(ing["archive"], None)
+            mf_path.write_text(json.dumps(mf))
+            with self.assertRaises(SummarizerError):
+                retranscribe_item(ldir, cfg, diarize="off", reuse_transcript=True)
+
+            # 3. Conflicting canonical files entry takes precedence over matching legacy archive_sha256.
+            mf["sources"][0]["archive_sha256"] = arch_sha
+            mf["files"][ing["archive"]] = {"sha256": "f" * 64, "size": arch.stat().st_size, "mtime_ns": 0}
+            mf_path.write_text(json.dumps(mf))
+            with self.assertRaises(SummarizerError):
+                retranscribe_item(ldir, cfg, diarize="off", reuse_transcript=True)
+
+            # 4. Unverified legacy source is rejected even when archive_sha256 matches.
+            mf["sources"][0]["archive_verified"] = False
+            mf["sources"][0]["archive_sha256"] = arch_sha
+            mf["files"].pop(ing["archive"], None)
+            mf_path.write_text(json.dumps(mf))
+            with self.assertRaises(SummarizerError):
+                retranscribe_item(ldir, cfg, diarize="off", reuse_transcript=True)
+
+    def test_round8_security_schemeless_fragments_ssh_tickets_and_linear_perf(self) -> None:
+        import time
+
+        # Value-aware basic_auth & ticket names in sanitize_public_url
+        self.assertEqual(sanitize_public_url("https://e.com/a?basic-auth=on"), "https://e.com/a?basic-auth=on")
+        for bad_q in (
+            "https://e.com/a?basic_auth=SECRET",
+            "https://e.com/a?casticket=SECRET",
+            "https://e.com/a?serviceticket=SECRET",
+            "https://e.com/a?authticket=SECRET",
+            "https://e.com/a?ticketid=SECRET",
+        ):
+            self.assertNotIn("SECRET", sanitize_public_url(bad_q) or "")
+
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw).resolve()
+            gdir = tmp / "gist-r8"
+            gdir.mkdir()
+
+            # 100k-character stress inputs must stay linear (< 0.3s each).
+            for label, payload in (
+                ("aaa", "A" * 100000),
+                ("dots", "." * 100000),
+                ("abdot", "ab." * 33333),
+                ("colonslash", ":/a" * 33333),
+                ("hex", "0123456789abcdef" * 6250),
+            ):
+                p = gdir / f"perf_{label}.md"
+                p.write_text("# T\n\n" + payload + "\n")
+                t0 = time.monotonic()
+                adapt_for_gist(p, gdir)
+                self.assertLess(time.monotonic() - t0, 0.3, label)
+
+            secret_cases = [
+                ("ip_port.md", "SECRET", "127.0.0.1:8080/a?token=SECRET\n"),
+                ("lh_port.md", "SECRET", "localhost:8080/a?token=SECRET\n"),
+                ("ip_no_path.md", "SECRET", "10.0.0.5:3000?token=SECRET\n"),
+                ("host_port.md", "SECRET", "www.e.com:8080/a?token=SECRET\n"),
+                ("dot_rel.md", "SECRET", "./cb?token=SECRET\n"),
+                ("dotdot_rel.md", "SECRET", "../cb?token=SECRET\n"),
+                ("api_rel.md", "SECRET", "api/v1/cb?token=SECRET\n"),
+                ("root_q.md", "SECRET", "/?token=SECRET\n"),
+                ("enc_path.md", "SECRET", "/a%20b/cb?token=SECRET\n"),
+                ("uni_host.md", "SECRET", "é.com/cb?token=SECRET\n"),
+                ("ref_rel.md", "SECRET", "[a]: cb?token=SECRET\n"),
+                ("unq_attr.md", "SECRET", "<a href=/cb?token=SECRET>x</a>\n"),
+                ("mp4_q.md", "SECRET", "video.mp4?token=SECRET\n"),
+                ("m3u8_q.md", "SECRET", "file.m3u8?token=SECRET\n"),
+                ("frag_after_tag.md", "SECRET", "https://e.com/a?x=<b>#access_token=SECRET\n"),
+                ("semi_after_q.md", "SECRET", 'https://e.com/a?x="a";token=SECRET\n'),
+                ("md_frag.md", "SECRET", "[x](cb#access_token=SECRET)\n"),
+                ("md_semi.md", "SECRET", "[x](cb;jsessionid=SECRET)\n"),
+                ("md_only_frag.md", "SECRET", "[x](#access_token=SECRET)\n"),
+                ("basic_auth_s.md", "SECRET", "https://e.com/a?basic_auth=SECRET\n"),
+                ("cas_t.md", "SECRET", "https://e.com/a?casticket=SECRET\n"),
+                ("svc_t.md", "SECRET", "https://e.com/a?serviceticket=SECRET\n"),
+                ("auth_t.md", "SECRET", "https://e.com/a?authticket=SECRET\n"),
+                ("tid.md", "SECRET", "https://e.com/a?ticketid=SECRET\n"),
+            ]
+            for fname, secret_val, body in secret_cases:
+                note = gdir / fname
+                note.write_text("# T\n\n" + body)
+                with self.assertRaises((SummarizerError, ValueError), msg=fname) as ctx:
+                    adapt_for_gist(note, gdir)
+                self.assertNotIn(secret_val, str(ctx.exception), fname)
+
+            ok_cases = [
+                ("ssh_git.md", "ssh://git@github.com/a/b.git\n"),
+                ("git_ssh.md", "git+ssh://git@github.com/a/b.git\n"),
+                ("sftp_anon.md", "sftp://anonymous@host/x\n"),
+                ("sess_type.md", "https://e.com/talks?session_type=a\n"),
+                ("basic_on.md", "https://e.com/a?basic-auth=on\n"),
+                ("yaml_semi.md", "config.yaml;token=5\n"),
+                ("os_semi.md", "os.environ;key=5\n"),
+                ("really_q.md", "Really?token=5\n"),
+                ("foo_q.md", "foo?key=val\n"),
+                ("mixed_semi.md", "Use `int x;key=5`; see https://e.com/a\n"),
+            ]
+            for fname, body in ok_cases:
+                note = gdir / fname
+                note.write_text("# T\n\n" + body)
+                adapt_for_gist(note, gdir)
