@@ -1,0 +1,24 @@
+# OS
+.DS_Store
+
+# Local workspace (inputs, intermediates, outputs, models, default vault)
+local/
+
+# Nix / direnv
+.direnv/
+result
+
+# Local harness & per-machine overrides
+.claude/
+.envrc.local.d/
+
+# Working plans
+docs/plans/
+
+# Python build & caches
+*.egg-info/
+__pycache__/
+*.pyc
+build/
+dist/
+.pytest_cache/
