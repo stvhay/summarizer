@@ -8,16 +8,14 @@ local/
 .direnv/
 result
 
-# Claude Code (local harness state)
+# Local harness & per-machine overrides
 .claude/
-
-# Local envrc overrides (per-machine)
 .envrc.local.d/
 
-# Working documents (local plans)
+# Working plans
 docs/plans/
 
-# Python packaging & test caches
+# Python build & caches
 *.egg-info/
 __pycache__/
 *.pyc

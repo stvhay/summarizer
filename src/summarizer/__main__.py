@@ -1,4 +1,4 @@
-"""Enable `python3 -m summarizer` invocation."""
+"""Enable `python -m summarizer` execution."""
 
 import sys
 

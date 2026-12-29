@@ -4,55 +4,55 @@ Turn videos, podcasts, conference sessions, multi-source dossiers, cooking recip
 
 ## Architecture: CLI Owns Mechanics, Agent Owns Judgment
 
-- **CLI (`summarizer`)** handles downloads, audio/video archiving, subtitles, local Whisper ASR, speaker diarization, frame/montage/scene extraction, PDF/EPUB/recipe parsing, checksums, cleanup, and publishing. Do not hand-roll raw `yt-dlp`, `ffmpeg`, or `gh gist` recipes when a `summarizer` subcommand exists.
-- **Agent** owns source discovery, profile selection, full-transcript/source comprehension, primary-source fact checking, visual slide/figure judgment, editorial synthesis, and copy-editing.
+- **CLI (`summarizer`)** handles acquisition, lossless Matroska archiving (`.mkv`/`.mka`), subtitle normalization, local Whisper ASR, speaker diarization, chapter tagging, visual extraction/cropping, verification, cleanup, and publishing. Do not hand-roll raw `yt-dlp`, `ffmpeg`, or `gh gist` commands when `summarizer` provides a verb.
+- **Agent** owns source discovery, profile selection, full-source comprehension, primary-source fact checking, visual judgment, synthesis, and copy-editing.
 
-## Workspace Layout
+## Unified Item Layout
 
-Default workspace is `./local` inside this repository (or configured `workspace` globally):
+Every prepared item lives in one portable directory under `<workspace>/summaries/<slug>/` (default `./local` inside a repo clone):
 
-- `local/inbox/` — unnamed local input material; check here when no path/URL is given.
-- `local/summaries/<slug>/` — durable source provenance, archive (`.mkv`/`.mka`), transcripts, selected `images/`, and summary `.md`.
-- `local/transcripts/` — scratch intermediates (WAVs, candidate bursts, contact sheets).
-- `local/models/` — local Whisper (`ggml-large-v3-turbo.bin`) and `sherpa-onnx` diarization models (`diarize/`).
-- `local/vault/` — default dedicated Obsidian vault (`Videos/`, `Podcasts/`, `Conferences/`, `Dossiers/`, `Recipes/`, `Textbooks/`, `Attachments/`, `Bases/`).
+- `manifest.json` — single relative-path manifest owning sources, talks, file hashes, warnings, and metadata.
+- `.work/` — disposable scratch files (WAVs, candidate downloads, contact sheets, locks, logs); removed cleanly with `summarizer clean <dir> --apply`.
+- Durable archives (`.mkv`/`.mka`), transcripts (`<id>.transcript.txt`), normalized SRTs, `images/`, `pages/`, and final Markdown notes sit directly inside `<slug>/`.
+
+## The 13-Verb CLI
+
+1. `ingest` — acquire any video, podcast, conference, recipe, textbook, or empty dossier.
+2. `add` — add a source (`web`, `pdf`, `epub`, `markdown`, `video`, `podcast`) to an existing item.
+3. `inspect` — read-only discovery (RSS episodes, PDF/EPUB TOC, media probe).
+4. `scaffold` — generate `synthesis.md` (dossier) or `README.md` (conference).
+5. `talks` — manage conference talks (`set`, `transcribe`, `index`).
+6. `transcribe` — run or re-run ASR and diarization on any media item.
+7. `speakers` — relabel speaker IDs across SRT, transcript, embedded subtitles, and manifest.
+8. `visuals` — `overview`, `burst`, `scenes`, `montage`, `crop`, `optimize`.
+9. `check` — read-only verification of items (`--deep`) or Obsidian vaults (`--vault`).
+10. `clean` — dry-run or `--apply` removal of disposable `.work/` (`--include-pages`).
+11. `publish` — `obsidian` (`<dir>` or `--all`) and `gist` (`<dir>`).
+12. `config` — `show` and `set <key> <value>`.
+13. `models` — `status` and `fetch diarize`.
 
 ## Core Workflow
 
-1. **Choose the domain workflow & profile** under `profiles/`:
-   - Interviews / news / commentary videos → [`profiles/video-interview.md`](profiles/video-interview.md)
+1. **Choose a profile** under `profiles/`:
+   - Interviews / news / commentary → [`profiles/video-interview.md`](profiles/video-interview.md)
    - Academic lectures / technical talks → [`profiles/video-academic.md`](profiles/video-academic.md)
    - Podcasts / audio-only discussions → [`profiles/podcast.md`](profiles/podcast.md)
-   - Multi-talk conference recordings → [`profiles/conference-session.md`](profiles/conference-session.md)
-   - Cross-source investigations / reports → [`profiles/dossier.md`](profiles/dossier.md)
+   - Multi-talk conference sessions → [`profiles/conference-session.md`](profiles/conference-session.md)
+   - Cross-source investigations → [`profiles/dossier.md`](profiles/dossier.md)
    - Cooking recipes (web, video, book) → [`profiles/recipe.md`](profiles/recipe.md)
    - Textbook chapters (PDF, EPUB, pages) → [`profiles/textbook-chapter.md`](profiles/textbook-chapter.md)
-2. **Prepare mechanically** with `summarizer`:
-   - Video: `summarizer prepare <url-or-file> --slug <4-6-word-slug>`
-   - Podcast: `summarizer podcast prepare <rss-or-audio> --slug <slug>` (plus `podcast label` to map speaker IDs)
-   - Conference: `summarizer conference init` → inspect montage → `conference set-talks` → `conference transcribe` / `conference frames` → `conference index`
-   - Dossier: `summarizer dossier init` → `dossier add` (videos, podcasts, URLs, PDFs, notes) → `dossier scaffold`
-   - Recipe: `summarizer recipe prepare <url-video-pdf-epub-or-images> --slug <slug>`
-   - Textbook: `summarizer textbook toc <file>` → `textbook prepare` → `textbook crop`
-3. **Read the full prepared source** (`transcript.txt`, `chapter.txt`, `recipe.draft.md`, or dossier sources). Never summarize from titles, abstracts, or partial slices alone.
-4. **Extract and review visuals when informative** (slides, charts, equations, recipe steps, textbook diagrams):
-   - Use `summarizer frames --montage` or `--scenes`, review contact sheets in one vision pass, refine with `--at` bursts if needed, and optimize selected images into `images/` via `summarizer frames optimize`.
-   - For textbook/book pages, inspect rendered `pages/page-*.png` and crop diagrams/equations with `summarizer textbook crop`.
-5. **Verify primary sources before polishing prose:**
-   - Academic talks/textbooks: cross-check definitions, theorems, experimental numbers, and garbled ASR terms against referenced papers (`arXiv`, published proceedings) and slides.
-   - Multi-source dossiers: separate primary evidence from secondary commentary and preserve explicit discrepancies.
-6. **Parallelize large jobs with subagents** when independent units exist (e.g., one worker per conference talk after boundaries are set, or parallel tracks for slide verification, primary-source checking, and drafting).
-7. **Draft & edit once:** follow the chosen profile, verify every blockquote verbatim against the source, and run one late clarity/conciseness pass without altering verified facts, quotes, or timestamps.
-8. **Verify & clean:**
-   - Run `summarizer check <dir>` (checks archive streams, markdown links, anchors, and chronological timestamps).
-   - Optionally dry-run/apply disposable cleanup: `summarizer clean <dir> [--apply]`.
-9. **Publish** (only when requested or configured for the target):
-   - Obsidian vault (default primary target): `summarizer publish obsidian <dir> [--vault <path>]` and `summarizer check --vault <path>`
-   - GitHub Gist (optional sharing target; requires explicit user authorization and authenticated `gh`): `summarizer publish gist <dir> [--public]`
+2. **Prepare mechanically** with `summarizer ingest` (and `add`, `talks`, `speakers`, or `scaffold` as needed).
+3. **Read the full prepared source** (`*.transcript.txt`, `chapter.txt`, `recipe.draft.md`, or dossier `sources/`). Never summarize from titles or partial slices alone.
+4. **Extract and review visuals when informative** (`summarizer visuals montage <dir>`, `summarizer visuals scenes <dir>`, `summarizer visuals burst <dir> --at 10`, `summarizer visuals crop <dir> --page 1 --box 0,0,100,100 --name fig`, `summarizer visuals optimize <img...> --out <dir>/images`).
+5. **Verify primary sources before polishing prose:** cross-check formulas, numbers, citations, and ASR garbles against slides and referenced papers; separate primary evidence from commentary in dossiers.
+6. **Parallelize independent units** with subagents (e.g., one worker per conference talk after boundaries are locked).
+7. **Draft & edit once:** follow the chosen profile, verify blockquotes verbatim, and run one clarity pass without altering verified facts, quotes, or timestamps.
+8. **Verify & clean:** run `summarizer check <dir> --deep` and `summarizer clean <dir> --apply`.
+9. **Publish** only when requested or configured: `summarizer publish obsidian <dir>` (or `publish gist <dir>` with explicit user consent).
 
 ## Non-Negotiable Guardrails
 
-- Never fabricate metadata, quotes, timestamps, citations, or verification results; mark unknown fields `null` or note missing sources explicitly.
-- Never bypass access controls or paywalls; ask the user for local downloads on login-walled sites.
-- Never publish private `.meta.json`, `.summarizer.json`, or signed URLs to GitHub Gist or public repos.
-- On blocked runs, preserve partial work and report the exact blocker.
+- Never fabricate metadata, quotes, timestamps, citations, or verification results.
+- Never bypass access controls or paywalls; ask for local downloads on login-walled sites.
+- Never publish `manifest.json`, `.meta.json`, `.mkv`/`.mka`, transcripts, or signed URLs to GitHub Gist or public repos.
+- Preserve existing user data under `local/`. On blocked runs, preserve partial files and report the exact blocker.

@@ -1,6 +1,6 @@
 # Profile: Academic Lectures & Technical Presentations
 
-Prioritize precision, notation fidelity, and explanatory completeness over inverted-pyramid brevity.
+Prioritize precision, notation fidelity, and explanatory completeness over brevity.
 
 ## Front Matter (YAML)
 
@@ -21,12 +21,8 @@ tags:
 
 ## Structure & Standards
 
-1. **Dependency-led organization**: follow the logical build-up of definitions, assumptions, methods, theorems, experiments, and limitations rather than forcing a generic `Bottom line` header when later concepts depend on earlier formalism. A brief 2–3 sentence orientation may open the note.
-2. **Status discipline**: explicitly separate proved results, experimental findings, conjectures, open problems, and speaker speculation.
-3. **Primary-source factual review (before copy-editing)**:
-   - Identify referenced papers/theorems from transcript and slides.
-   - Fetch abstracts/papers (`arXiv`, proceedings, Semantic Scholar) and cross-check formulas, theorem conditions, baseline comparisons, and experimental metrics.
-   - Repair ASR garbles of technical terms/names (e.g., *Kaylee table* → *Cayley table*; *cautious rush* → *Cauchy–Schwarz*). Preserve original ASR files untouched; put corrections in the summary.
-   - Record real discrepancies between the delivered talk and published abstract/paper rather than silently smoothing them over.
-4. **Visuals & math**: capture legible equations, architecture diagrams, plots, and result tables (`summarizer frames --scenes` / `--at` + `frames optimize`). Render equations in LaTeX (`$...$`, `$$...$$`) so prose stays self-contained.
-5. **References section**: close with `## References` listing the speaker's paper(s) and key cited works (authors, year, title, arXiv/DOI, one-line role).
+1. **Dependency-led organization**: follow the logical build-up of definitions, assumptions, methods, theorems, experiments, and limitations.
+2. **Status discipline**: separate proved results, experimental findings, conjectures, open problems, and speculation.
+3. **Primary-source verification**: fetch referenced papers (`arXiv`, proceedings) and cross-check formulas, theorem conditions, baselines, and metrics. Repair ASR garbles in the summary while keeping raw transcript files untouched. Note real discrepancies between the talk and published paper.
+4. **Visuals & math**: capture legible equations, diagrams, plots, and result tables with `summarizer visuals scenes <dir>` / `summarizer visuals burst <dir> --at 10` + `summarizer visuals optimize <img...> --out <dir>/images`. Render math in LaTeX (`$...$`, `$$...$$`).
+5. **References section**: close with `## References` listing the speaker's paper(s) and key cited works.

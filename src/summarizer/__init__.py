@@ -1,3 +1,3 @@
-"""Summarizer CLI package for archival media/document preparation and publishing."""
+"""Unified archival media, document, recipe, and textbook preparation toolkit."""
 
-__version__ = "0.2.0"
+__version__ = "1.0.0"

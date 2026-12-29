@@ -1,15 +1,15 @@
 # Profile: Podcasts & Audio-Only Discussions
 
-Audio-only conversations rely on accurate speaker attribution and structured argument synthesis rather than visuals.
+Audio-only conversations rely on accurate speaker attribution and structured argument synthesis.
 
 ## Mechanical Pipeline
 
-1. Inspect RSS episodes if needed: `summarizer podcast list <rss-url>`.
-2. Prepare audio archive (`.mka`) + subtitles/ASR + diarization:
-   `summarizer podcast prepare <rss-url-or-file> --slug <slug> [--episode 0]`
-3. Map generic labels (`SPEAKER_00`, `SPEAKER_01`) to real names once verified against intro/show notes:
-   `summarizer podcast label local/summaries/<slug> SPEAKER_00="Host" SPEAKER_01="Guest"`
-4. Check `podcast.json` / `transcript.txt` for diarization status; if `diarized: false` and models are missing, note speaker ambiguity or run `summarizer models fetch diarize` with user consent.
+1. Inspect RSS episodes: `summarizer inspect <rss-url>`
+2. Acquire audio archive (`.mka`), subtitles/ASR, and diarization:
+   `summarizer ingest <rss-url-or-file> --kind podcast --slug <slug> --episode 0`
+3. Map generic labels (`SPEAKER_00`, `SPEAKER_01`) once verified against intro/show notes:
+   `summarizer speakers local/summaries/<slug> SPEAKER_00="Host" SPEAKER_01="Guest"`
+4. If `manifest.json` reports `diarized: false` and models are missing, note speaker ambiguity or run `summarizer models fetch diarize` (with user consent) followed by `summarizer transcribe local/summaries/<slug>`.
 
 ## Front Matter (YAML)
 
@@ -33,7 +33,7 @@ tags:
 
 ## Editorial Standards
 
-- Lead with `## Bottom line` (4–6 bold thesis bullets) and organize the body by substantive topics, debates, and concrete anecdotes/examples.
-- Attribute every argument, disagreement, and prediction accurately to the speaker who stated it.
-- Include timestamp links or chapter markers (`HH:MM:SS`) in major headings; preserve verified verbatim quotes.
-- Skip visual extraction steps unless companion show-note charts/artifacts were explicitly supplied.
+- Lead with `## Bottom line` (4–6 bold thesis bullets) and organize the body by substantive topics, debates, and concrete examples.
+- Attribute every argument, disagreement, and prediction to the speaker who made it.
+- Include timestamp links or chapter markers (`HH:MM:SS`) in major headings and verify verbatim quotes.
+- Skip visual extraction unless companion show-note figures were supplied.

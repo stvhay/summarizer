@@ -22,9 +22,9 @@ tags:
 
 ## Structure & Standards
 
-1. **Lead with `## Bottom line`** — 4–6 standalone bold thesis bullets, each followed by a short explanation. Do not duplicate this synthesis in a separate executive summary or closing recap.
-2. **Organize the body by main claims, frameworks, and tensions**, not minute-by-minute timestamps.
-3. **Selective timestamps in major headings**: e.g. `## Autonomous agents cross a line · [13:05](https://...)`. Mark substantive transitions; skip sponsor reads and minor asides.
-4. **Preserve attribution & disagreement**: distinguish established fact from speaker claims, speculation, recommendations, and disclosures.
-5. **Quote sparingly & verbatim**: verify every blockquote character-for-character against `transcript.txt`.
-6. **Visuals only when additive**: include charts, slides, diagrams, or dense on-screen tables via `summarizer frames --scenes` / `--at` + `frames optimize`. Omit talking heads and studio B-roll.
+1. **Lead with `## Bottom line`** — 4–6 standalone bold thesis bullets, each followed by a short explanation. Do not duplicate this synthesis in a separate recap.
+2. **Organize by main claims, frameworks, and tensions**, not minute-by-minute timestamps.
+3. **Selective timestamps in major headings**: e.g. `## Autonomous agents cross a line · [13:05](https://...)`.
+4. **Preserve attribution & disagreement**: distinguish established fact from claims, speculation, and disclosures.
+5. **Quote sparingly & verbatim**: verify every blockquote against `*.transcript.txt`.
+6. **Visuals only when additive**: capture charts, slides, diagrams, or dense tables with `summarizer visuals scenes <dir>` / `summarizer visuals burst <dir> --at 10` + `summarizer visuals optimize <img...> --out <dir>/images`. Omit talking heads and B-roll.

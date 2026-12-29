@@ -1,1 +1,1 @@
-"""Offline unit and integration tests for summarizer."""
+"""Offline test suite for summarizer v1.0."""
