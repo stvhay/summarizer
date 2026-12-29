@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import hashlib
 import html as html_lib
@@ -12,6 +13,7 @@ from pathlib import Path
 import re
 import socket
 import ssl
+import stat
 import subprocess
 import tempfile
 from urllib.parse import unquote_plus, urlparse, urlunparse
@@ -316,7 +318,18 @@ def require(condition: object, message: str) -> None:
 def safe_path(path: str | Path) -> Path:
     """Normalize path without following symlinks and reject any symlink component."""
     resolved = Path(os.path.abspath(os.fspath(path)))
-    require(not any(p.is_symlink() for p in (resolved, *resolved.parents)), f"Symlink path refused: {resolved}")
+    cur = Path(resolved.anchor or "/")
+    for part in resolved.parts[1:] if resolved.anchor else resolved.parts:
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except (FileNotFoundError, NotADirectoryError):
+            break
+        except OSError as exc:
+            if exc.errno == errno.ENAMETOOLONG:
+                break
+            continue
+        require(not stat.S_ISLNK(st.st_mode), f"Symlink path refused: {resolved}")
     return resolved
 
 
@@ -326,7 +339,10 @@ def contained_path(root: Path, relative: str | Path) -> Path:
     require(not rel.is_absolute() and ".." not in rel.parts, f"Path escapes item directory: {relative}")
     base = safe_path(root)
     candidate = safe_path(base / rel)
-    require(candidate.is_relative_to(base), f"Path escapes item directory: {relative}")
+    base_n = os.path.normcase(os.fspath(base))
+    cand_n = os.path.normcase(os.fspath(candidate))
+    prefix = base_n if base_n.endswith(os.sep) else base_n + os.sep
+    require(cand_n == base_n or cand_n.startswith(prefix), f"Path escapes item directory: {relative}")
     return candidate
 
 
@@ -741,7 +757,8 @@ def _extract_boundaries(text: str) -> tuple[list[str], str]:
             for part in parts:
                 if part:
                     destinations.append(part)
-            rest_masks.append((m.start(grp), m.end(grp), " "))
+            if attr_name != "srcset":
+                rest_masks.append((m.start(grp), m.end(grp), " "))
 
     # 4. Angle autolinks `<url>`.
     if "<" in work:

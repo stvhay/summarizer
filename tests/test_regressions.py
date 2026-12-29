@@ -2100,6 +2100,7 @@ class RegressionsTest(unittest.TestCase):
 
     def test_round12_canonical_scanner_and_md_link_perf(self) -> None:
         import time
+        from summarizer.core import safe_path
         from summarizer.frontmatter import MD_LINK_RE
 
         # MD_LINK_RE preserves exact 3 capture groups (bang, label, target) and runs linearly.
@@ -2149,6 +2150,9 @@ class RegressionsTest(unittest.TestCase):
                 ("esc_rp_t.md", "SECRET", r"[a](https://ghp_a\)SECRET@h/x)" + "\n"),
                 ("raw_rp_u.md", "SECRET", "[a](https://u:pa)SECRET@h/x)\n"),
                 ("raw_rp_t.md", "SECRET", "[a](https://ghp_a)SECRET@h/x)\n"),
+                ("srcset_comma_pw.md", "SECRET", '<img srcset="https://u:SECRET,x@h.com/a.png 1x">\n'),
+                ("srcset_space_s3.md", "SECRET", '<img srcset="https://b.s3.amazonaws.com/my chart.png?X-Amz-Signature=SECRET 2x">\n'),
+                ("srcset_multi_url.md", "SECRET", '<img srcset="https://e.com/a.png 1x https://e.com/b.png?token=SECRET 2x">\n'),
             ]
             for fname, secret_val, body in secret_cases:
                 note = gdir / fname
@@ -2171,6 +2175,7 @@ class RegressionsTest(unittest.TestCase):
                 ("tbl_host_mail.md", "|[A](https://a.dev)|alice@x.dev|\n"),
                 ("john_semi.md", "John:16;key=5\n"),
                 ("line_semi.md", "line:12;key=5\n"),
+                ("srcset_clean.md", '<img srcset="https://e.com/a.png 1x, https://e.com/b.png 2x">\n'),
             ]
             for fname, body in ok_cases:
                 note = gdir / fname
@@ -2182,9 +2187,25 @@ class RegressionsTest(unittest.TestCase):
                 ("q_pairs_30k", "https://e.com/a?" + "a=1?" * 30000),
                 ("md_nested_20k", "](" * 20000 + ")" * 20000),
                 ("q_160k", "https://e.com/a?" + "?" * 160000 + "=1"),
+                ("deep_path_link", "[x](" + ("a/" * 60000) + "b)"),
             ):
                 p = gdir / f"perf12_{label}.md"
                 p.write_text("# T\n\n" + payload + "\n")
                 t0 = time.monotonic()
                 adapt_for_gist(p, gdir)
                 self.assertLess(time.monotonic() - t0, 0.3, label)
+
+            # safe_path still refuses symlink components including non-existent children and broken links.
+            target_dir = tmp / "real-dir"
+            target_dir.mkdir()
+            link_dir = tmp / "link-dir"
+            link_dir.symlink_to(target_dir)
+            with self.assertRaises(SummarizerError):
+                safe_path(link_dir / "missing" / "child.txt")
+            broken_link = tmp / "broken-link"
+            broken_link.symlink_to(tmp / "does-not-exist")
+            with self.assertRaises(SummarizerError):
+                safe_path(broken_link)
+            if Path("/tmp").is_symlink():
+                with self.assertRaises(SummarizerError):
+                    safe_path("/tmp/nonexistent-summarizer-check")
